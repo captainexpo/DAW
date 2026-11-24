@@ -84,7 +84,7 @@ pub fn UITask() !dvui.App.Result {
                 _ = project.audio_engine.status.playing.store(false, .monotonic);
                 _ = project.audio_engine.status.seek_request.store(0, .monotonic);
             } else {
-                const list = try audio.buildEventList(&project, project.tracks.items[0], gpa_alloc);
+                const list = try audio.buildEventList(&project, project.track_map.get(1).?, gpa_alloc);
                 std.debug.print("Built and swapped event list: {any}\n", .{list.items});
                 if (engine.pending.swap(list, .acq_rel)) |stale| {
                     audio.freeEventList(stale, gpa_alloc);
@@ -193,10 +193,10 @@ pub fn appInit(win: *dvui.Window) !void {
     audio_device = try zaudio.Device.create(null, config);
     try audio_device.start();
 
-    try project.tracks.append(gpa_alloc, try .init(gpa_alloc, &audio.synth));
+    const trackid = try project.addTrack(gpa_alloc, try .init(gpa_alloc, &audio.synth));
     const clip = try project.addClip(gpa_alloc, try .init(gpa_alloc));
     const clipPtr = project.clip_map.get(clip) orelse return error.ClipNotFound;
-    _ = try project.tracks.items[0].addClip(gpa_alloc, clipPtr);
+    _ = try project.track_map.get(trackid).?.addClip(gpa_alloc, clipPtr);
 
     piano_roll = PianoRoll.init(&project, clipPtr, gpa_alloc);
     track_arranger = TrackArrange.init(&project, gpa_alloc);

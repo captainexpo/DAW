@@ -41,22 +41,22 @@ pub const UIEvent = union(enum) {
 
     pub fn inverse(event: UIEvent) UIEvent {
         switch (event) {
-            .note_place => |edit|  return .{.note_delete = edit },
-            .note_delete => |edit|  return .{ .note_place = edit },
-            .note_move => |move| return .{ .note_move = .{ .clip = move.clip, .from = move.to, .to = move.from }},
-            .clip_place => |edit|  return .{.clip_delete = edit },
-            .clip_delete => |edit|  return .{ .clip_place = edit },
-            .clip_move => |move| return .{ .clip_move = .{ .track = move.track, .clip = move.clip, .from = move.to, .to = move.from }},
+            .note_place => |edit| return .{ .note_delete = edit },
+            .note_delete => |edit| return .{ .note_place = edit },
+            .note_move => |move| return .{ .note_move = .{ .clip = move.clip, .from = move.to, .to = move.from } },
+            .clip_place => |edit| return .{ .clip_delete = edit },
+            .clip_delete => |edit| return .{ .clip_place = edit },
+            .clip_move => |move| return .{ .clip_move = .{ .track = move.track, .clip = move.clip, .from = move.to, .to = move.from } },
         }
     }
 
     pub fn dbgPrint(self: UIEvent) void {
         switch (self) {
             .note_place => |edit| std.debug.print("Note Place {}", .{edit}),
-            .note_delete => |edit|  std.debug.print("Note Delete {}", .{edit}),
+            .note_delete => |edit| std.debug.print("Note Delete {}", .{edit}),
             .note_move => |move| std.debug.print("Note Move {}", .{move}),
-            .clip_place => |edit|  std.debug.print("Clip Place {}", .{edit}),
-            .clip_delete => |edit|  std.debug.print("Clip Delete {}", .{edit}),
+            .clip_place => |edit| std.debug.print("Clip Place {}", .{edit}),
+            .clip_delete => |edit| std.debug.print("Clip Delete {}", .{edit}),
             .clip_move => |move| std.debug.print("Clip Move {}", .{move}),
         }
     }
@@ -68,13 +68,13 @@ pub const UIEventResult = union(enum) {
     note_move: ?usize,
     clip_place: ?ClipHandle,
     clip_delete: bool,
-    clip_move: void,
+    clip_move: ?ClipHandle,
 };
 
 pub const Project = struct {
     tempo: f64 = 100,
-    tracks: std.ArrayList(*Track),
     clip_map: std.AutoHashMap(ClipId, *MidiClip) = undefined,
+    track_map: std.AutoHashMap(TrackId, *Track) = undefined,
     history: Stack(UIEvent) = undefined,
 
     audio_engine: *audio.Engine = undefined,
@@ -86,13 +86,13 @@ pub const Project = struct {
     steps_per_beat: u32 = 16,
 
     largest_clipid: ClipId = 0,
+    largest_trackid: TrackId = 0,
 
     SR: u32 = 48000,
 
-
     pub fn init(allocator: std.mem.Allocator) Project {
         return Project{
-            .tracks = .empty,
+            .track_map = .init(allocator),
             .clip_map = .init(allocator),
             .history = .init(allocator),
         };
@@ -106,22 +106,42 @@ pub const Project = struct {
         return self.largest_clipid;
     }
 
+
+
     pub fn removeClip(self: *Project, alloc: std.mem.Allocator, clip: ClipId) !void {
         _ = self.clip_map.remove(clip);
         _ = alloc;
     }
 
+    pub fn addTrack(self: *Project, alloc: std.mem.Allocator, track: *Track) !TrackId {
+        _ = alloc;
+        self.largest_trackid += 1;
+        try self.track_map.put(self.largest_trackid, track);
+        track.id = self.largest_trackid;
+        return self.largest_trackid;
+    }
+
+    pub fn removeTrack(self: *Project, alloc: std.mem.Allocator, track: TrackId) !void {
+        _ = alloc;
+        _ = self.track_map.remove(track);
+    }
+
     pub fn deinit(self: *Project, allocator: std.mem.Allocator) void {
-        for (self.tracks.items) |track| {
-            track.deinit(allocator);
+        {
+            var iter = self.track_map.iterator();
+            while (iter.next()) |next| {
+                next.value_ptr.*.deinit(allocator);
+            }
+            self.track_map.deinit();
         }
 
-        var iter = self.clip_map.iterator();
-        while (iter.next()) |next| {
-            next.value_ptr.*.deinit(allocator);
+        {
+            var iter = self.clip_map.iterator();
+            while (iter.next()) |next| {
+                next.value_ptr.*.deinit(allocator);
+            }
+            self.clip_map.deinit();
         }
-        self.clip_map.deinit();
-        self.tracks.deinit(allocator);
     }
 
     pub fn dbgPrintHistory(self: *Project) void {
@@ -159,23 +179,22 @@ pub const Project = struct {
             },
             .clip_place => |edit| {
                 const instance: MidiClipInstance = .{ .duration = edit.duration, .start = edit.start, .parent = self.clip_map.get(edit.clip).? };
-                return .{ .clip_place = self.tracks.items[edit.track].addClipInstance(allocator, instance) catch return .{ .clip_place = null } };
+                return .{ .clip_place = self.track_map.get(edit.track).?.addClipInstance(allocator, instance) catch return .{ .clip_place = null } };
             },
             .clip_delete => |edit| {
                 const instance: MidiClipInstance = .{ .duration = edit.duration, .start = edit.start, .parent = self.clip_map.get(edit.clip).? };
-                return .{ .clip_delete = self.tracks.items[edit.track].removeClipInstance(allocator, instance) };
+                return .{ .clip_delete = self.track_map.get(edit.track).?.removeClipInstance(allocator, instance) };
             },
             .clip_move => |move| {
                 _ = self.applyEvent(.{ .clip_delete = move.from }, allocator);
-                _ = self.applyEvent(.{ .clip_place = move.to }, allocator);
-                return .{ .clip_move = {} };
+                return .{ .clip_move = self.applyEvent(.{ .clip_place = move.to }, allocator).clip_place };
             },
         }
     }
 };
 
 pub const ClipHandle = struct {
-    track: *Track, // Fine because the tracks are heap allocated and pointers won't be invalidated by the arraylist of them growing in the project
+    track: TrackId,
     clip: u32,
 };
 
@@ -189,6 +208,8 @@ pub const Track = struct {
     solo: bool = false,
 
     instrument: *instrument.Synth = undefined,
+
+    id: TrackId = 0,
 
     pub fn init(alloc: std.mem.Allocator, synth: *instrument.Synth) !*Track {
         const track = try alloc.create(Track);
@@ -211,7 +232,7 @@ pub const Track = struct {
         try self.clips.insert(alloc, i, instance);
 
         // try self.clips.append(alloc, instance);
-        return .{ .clip = @intCast(i), .track = self };
+        return .{ .clip = @intCast(i), .track = self.id };
     }
 
     pub fn removeClipInstance(self: *Track, alloc: std.mem.Allocator, instance: MidiClipInstance) bool {

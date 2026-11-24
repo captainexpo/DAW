@@ -79,17 +79,29 @@ pub const PianoRoll = struct {
     }
 
     fn addNote(self: *PianoRoll, note: data.Note) ?usize {
-        // Assume sorted note array
-        // var i: usize = 0;
-        // while (i < self.midi_track.notes.items.len and self.midi_track.notes.items[i].start <= note.start) : (i += 1) {}
-        // self.midi_track.notes.insert(self.allocator, i, note) catch return null;
-
-        const res = self.project.perform(.{ .note_place = .{ .clip = self.midi_track.id, .note = note } }, self.allocator) orelse return null;
+        const res = self.project.perform(.{ .note_place = .{
+            .clip = self.midi_track.id,
+            .note = note,
+        } }, self.allocator) orelse return null;
         self.project.dbgPrintHistory();
         // TODO: optimize this so that it only checks the currently added note
         self.recalculateBeats();
 
         return res.note_place;
+    }
+
+    fn moveNote(self: *PianoRoll, i: usize, new: data.Note) ?usize {
+        if (std.meta.eql(self.midi_track.notes.items[i], new)) return i;
+
+        const res = self.project.perform(.{ .note_move = .{
+            .clip = self.midi_track.id,
+            .from = self.midi_track.notes.items[i],
+            .to = new,
+        } }, self.allocator) orelse return null;
+        self.project.dbgPrintHistory();
+        // TODO: optimize this so that it only checks the currently added note
+        self.recalculateBeats();
+        return res.note_move;
     }
 
     pub inline fn visualWidth(self: *PianoRoll) f32 {
@@ -166,12 +178,16 @@ pub const PianoRoll = struct {
     }
 
     pub fn setSpan(self: *PianoRoll, i: usize, span: griddrag.Span) usize {
-        var note = self.midi_track.notes.orderedRemove(i);
-        note.pitch = self.rowToPitch(span.row);
-        note.start = self.positionsToSteps(span.start);
-        note.duration = self.positionsToSteps(span.len);
-        self.recalculateBeats();
-        return self.addNote(note).?;
+        // var note = self.midi_track.notes.orderedRemove(i);
+
+        const newNote: data.Note = .{
+            .pitch = self.rowToPitch(span.row),
+            .start = self.positionsToSteps(span.start),
+            .duration = self.positionsToSteps(span.len),
+            .velocity = self.midi_track.notes.items[i].velocity,
+        };
+        // self.recalculateBeats();
+        return self.moveNote(i, newNote).?;
     }
 
     pub fn createAt(self: *PianoRoll, row: u32, col: u32, len: u32) ?usize {
@@ -250,7 +266,9 @@ pub const PianoRoll = struct {
 
         var playhead_draw_offset: u32 = 0;
         var do_draw_playhead = false;
-        for1: for (self.project.tracks.items) |track| {
+        var trackiter = self.project.track_map.iterator();
+        for1: while (trackiter.next()) |val| {
+            const track = val.value_ptr.*;
             for (track.clips.items) |clip| {
                 if (clip.parent == self.midi_track and clip.start * steps_per_measure <= self.project.playhead_pos) {
                     do_draw_playhead = true;

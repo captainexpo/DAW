@@ -8,7 +8,7 @@ const drawing = @import("../drawing.zig");
 pub const TrackArrange = struct {
     project: *data.Project,
 
-    track_arrange_order: std.ArrayList(*data.Track) = undefined,
+    track_arrange_order: std.ArrayList(data.TrackId) = undefined,
 
     drag: griddrag.GridDrag(ClipHandle) = .{},
 
@@ -24,10 +24,15 @@ pub const TrackArrange = struct {
     selected_clip: ?*data.MidiClip = null,
 
     pub fn init(project: *data.Project, allocator: std.mem.Allocator) TrackArrange {
+        var order = std.ArrayList(data.TrackId).empty;
+        var iter = project.track_map.keyIterator();
+        while (iter.next()) |key| {
+            order.append(allocator, key.*) catch break;
+        }
         return TrackArrange{
             .project = project,
             .allocator = allocator,
-            .track_arrange_order = project.tracks,
+            .track_arrange_order = order,
         };
     }
 
@@ -40,7 +45,7 @@ pub const TrackArrange = struct {
     }
 
     pub inline fn visualHeight(self: *TrackArrange) f32 {
-        return @as(f32, @floatFromInt(self.project.tracks.items.len)) * self.track_h;
+        return @as(f32, @floatFromInt(self.project.track_map.count())) * self.track_h;
     }
 
     pub fn trackArranger(self: *TrackArrange) void {
@@ -86,14 +91,15 @@ pub const TrackArrange = struct {
     //   fn createAt(ctx, row: u32, col: u32, len: u32) ?Handle
     //   fn remove(ctx, h: Handle) void
 
-    fn clipAt(self: *TrackArrange, track: u32, measure: u32) ?ClipHandle {
-        for (self.project.tracks.items[track].clips.items, 0..) |*n, i| {
-            if (measure >= n.start and measure < n.end()) return .{ .track = self.project.tracks.items[track], .clip = @intCast(i) };
+    fn clipAt(self: *TrackArrange, track: data.TrackId, measure: u32) ?ClipHandle {
+        const trackobj = self.project.track_map.get(track) orelse return null;
+        for (trackobj.clips.items, 0..) |*n, i| {
+            if (measure >= n.start and measure < n.end()) return .{ .track = track, .clip = @intCast(i) };
         }
         return null;
     }
 
-    pub fn getTrackPosition(self: *TrackArrange, track: *data.Track) ?u32 {
+    pub fn getTrackPosition(self: *TrackArrange, track: data.TrackId) ?u32 {
         for (self.track_arrange_order.items, 0..) |t, i| {
             if (t == track) return @intCast(i);
         }
@@ -101,12 +107,12 @@ pub const TrackArrange = struct {
     }
 
     pub fn getClipFromRef(self: *TrackArrange, ref: ClipHandle) data.MidiClipInstance {
-        _ = self;
-        return ref.track.clips.items[ref.clip];
+        return self.project.track_map.get(ref.track).?.clips.items[ref.clip];
     }
 
     pub fn itemAt(self: *TrackArrange, row: u32, col: u32) ?ClipHandle {
-        return self.clipAt(row, col);
+        if (row >= self.track_arrange_order.items.len) return null;
+        return self.clipAt(self.track_arrange_order.items[row], col);
     }
 
     pub fn getSpan(self: *TrackArrange, i: ClipHandle) griddrag.Span {
@@ -115,11 +121,20 @@ pub const TrackArrange = struct {
     }
 
     pub fn setSpan(self: *TrackArrange, i: ClipHandle, span: griddrag.Span) ClipHandle {
-        _ = self;
-        var c = &i.track.clips.items[i.clip];
-        c.duration = span.len;
-        c.start = span.start;
-        return .{ .track = i.track, .clip = i.clip };
+        const c = self.project.track_map.get(i.track).?.clips.items[i.clip];
+        const newTrack = self.track_arrange_order.items[span.row];
+
+        if (c.start == span.start and c.duration == span.len and newTrack == i.track) return i;
+
+        const clip_id = c.parent.id;
+        const res = self.project.perform(.{ .clip_move = .{
+            .clip = clip_id,
+            .track = i.track,
+            .from = .{ .track = i.track, .clip = clip_id, .start = c.start, .duration = c.duration },
+            .to = .{ .track = newTrack, .clip = clip_id, .start = span.start, .duration = span.len },
+        } }, self.allocator) orelse return i;
+
+        return res.clip_move orelse i;
     }
 
     pub fn createAt(self: *TrackArrange, row: u32, col: u32, len: u32) ?ClipHandle {
@@ -128,14 +143,27 @@ pub const TrackArrange = struct {
         return self.addInstance(self.track_arrange_order.items[row], .{ .duration = len, .start = col, .parent = self.selected_clip.? });
     }
 
-    fn addInstance(self: *TrackArrange, track: *data.Track, instance: data.MidiClipInstance) ?ClipHandle {
-        const handle = track.addClipInstance(self.allocator, instance) catch return null;
-        return handle;
+    fn addInstance(self: *TrackArrange, track: data.TrackId, instance: data.MidiClipInstance) ?ClipHandle {
+        // const handle = track.addClipInstance(self.allocator, instance) catch return null;
+        const res = self.project.perform(.{ .clip_place = .{
+            .clip = instance.parent.id,
+            .track = track,
+            .start = instance.start,
+            .duration = instance.duration,
+        } }, self.allocator);
+
+        return res.?.clip_place;
     }
 
     fn removeClip(self: *TrackArrange, i: ClipHandle) void {
-        _ = self;
-        _ = i.track.clips.swapRemove(i.clip);
+        // _ = i.track.clips.swapRemove(i.clip);
+        const c = self.project.track_map.get(i.track).?.clips.items[i.clip];
+        _ = self.project.perform(.{ .clip_delete = .{
+            .clip = c.parent.id,
+            .track = i.track,
+            .start = c.start,
+            .duration = c.duration,
+        } }, self.allocator);
 
         // TODO: optimize this so that it only checks the currently added note
         // self.recalculateSteps();
@@ -150,7 +178,7 @@ pub const TrackArrange = struct {
             .cell_w = self.measure_w,
             .cell_h = self.track_h,
             .cols = self.measures,
-            .rows = @truncate(self.project.tracks.items.len),
+            .rows = @truncate(self.project.track_map.count()),
         };
         self.drag.handleInput(self, grid, wd, rs);
     }
@@ -189,12 +217,13 @@ pub const TrackArrange = struct {
 
         // Clips
         for (self.track_arrange_order.items, 0..) |track, i| {
-            for (track.clips.items) |*clip| {
+            const trackobj = self.project.track_map.get(track).?;
+            for (trackobj.clips.items) |*clip| {
                 const x = @as(f32, @floatFromInt(clip.start)) * self.measure_w;
                 const y = @as(f32, @floatFromInt(i)) * self.track_h;
                 const w = @as(f32, @floatFromInt(clip.duration)) * self.measure_w;
 
-                self.drawClip(rs, track, clip, i, x + 1, y + 1, w - 2, self.track_h - 2);
+                self.drawClip(rs, trackobj, clip, i, x + 1, y + 1, w - 2, self.track_h - 2);
             }
         }
 
@@ -210,7 +239,6 @@ pub const TrackArrange = struct {
     fn drawClip(self: *TrackArrange, rs: dvui.RectScale, track: *data.Track, clip: *data.MidiClipInstance, idx: usize, x: f32, y: f32, w: f32, h: f32) void {
         _ = track;
         _ = idx;
-
 
         // Background
         const content_rect: dvui.Rect = .{ .x = x, .y = y, .w = w, .h = h };
