@@ -1,0 +1,292 @@
+const std = @import("std");
+const dvui = @import("dvui");
+const data = @import("../data.zig");
+const griddrag = @import("../griddrag.zig");
+const drawing = @import("../drawing.zig");
+
+pub fn noteName(pitch: u8) []const u8 {
+    return switch (pitch % 12) {
+        0 => "C",
+        1 => "C#",
+        2 => "D",
+        3 => "D#",
+        4 => "E",
+        5 => "F",
+        6 => "F#",
+        7 => "G",
+        8 => "G#",
+        9 => "A",
+        10 => "A#",
+        11 => "B",
+        else => unreachable,
+    };
+}
+
+fn noteLessThan(_: void, a: data.Note, b: data.Note) bool {
+    return a.start < b.start;
+}
+
+pub const PianoRoll = struct {
+    const top_pitch: u7 = 127; // B5 (MIDI), bottom row is C3 = 48
+    const bottom_pitch: u7 = 0;
+    cell_w: f32 = 20,
+    cell_h: f32 = 14,
+    positions_per_beat: u32 = 4,
+    beats: u32 = 16,
+    rows: u32 = @as(u32, top_pitch) - bottom_pitch + 1, // full MIDI range
+    min_beats: u32 = 16,
+
+    midi_track: *data.MidiClip,
+    project: *data.Project,
+
+    drag: griddrag.GridDrag(usize) = .{},
+
+    allocator: std.mem.Allocator = undefined,
+
+    scroll_info: dvui.ScrollInfo = .{ .horizontal = .auto, .vertical = .auto },
+
+    pub fn init(project: *data.Project, track: *data.MidiClip, allocator: std.mem.Allocator) PianoRoll {
+        return PianoRoll{
+            .project = project,
+            .midi_track = track,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *PianoRoll) void {
+        _ = self;
+    }
+
+    fn isBlackKey(_: *PianoRoll, p: u8) bool {
+        return switch (p % 12) {
+            1, 3, 6, 8, 10 => true,
+            else => false,
+        };
+    }
+
+    fn noteAt(self: *PianoRoll, pitch: u8, step: u32) ?usize {
+        for (self.midi_track.notes.items[0..self.midi_track.notes.items.len], 0..) |n, i| {
+            if (n.pitch == pitch and step >= self.stepsToPositions(n.start) and step < self.stepsToPositions(n.end())) return i;
+        }
+        return null;
+    }
+
+    fn removeNote(self: *PianoRoll, i: usize) void {
+        _ = self.project.perform(.{ .note_delete = .{ .clip = self.midi_track.id, .note = self.midi_track.notes.items[i] } }, self.allocator);
+
+        // TODO: optimize this so that it only checks the currently added note
+        self.recalculateBeats();
+    }
+
+    fn addNote(self: *PianoRoll, note: data.Note) ?usize {
+        // Assume sorted note array
+        // var i: usize = 0;
+        // while (i < self.midi_track.notes.items.len and self.midi_track.notes.items[i].start <= note.start) : (i += 1) {}
+        // self.midi_track.notes.insert(self.allocator, i, note) catch return null;
+
+        const res = self.project.perform(.{ .note_place = .{ .clip = self.midi_track.id, .note = note } }, self.allocator) orelse return null;
+        self.project.dbgPrintHistory();
+        // TODO: optimize this so that it only checks the currently added note
+        self.recalculateBeats();
+
+        return res.note_place;
+    }
+
+    pub inline fn visualWidth(self: *PianoRoll) f32 {
+        return @as(f32, @floatFromInt(self.beats * self.positions_per_beat)) * self.cell_w;
+    }
+    pub inline fn visualHeight(self: *PianoRoll) f32 {
+        return @as(f32, @floatFromInt(self.rows)) * self.cell_h;
+    }
+
+    pub fn recalculateBeats(self: *PianoRoll) void {
+        var longest: u32 = 0;
+        for (self.midi_track.notes.items) |*note| {
+            const e = note.end() / self.project.steps_per_beat;
+            if (e > longest) longest = e;
+        }
+        self.beats = @max(self.min_beats, longest + 4);
+    }
+
+    pub fn pianoRoll(self: *PianoRoll) void {
+        var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .vertical });
+        defer row.deinit();
+
+        var keys_rs: dvui.RectScale = undefined;
+        {
+            var left = dvui.box(@src(), .{}, .{
+                .expand = .vertical,
+                .background = true,
+                .border = .all(1),
+                .min_size_content = .{ .w = 40 },
+            });
+            defer left.deinit();
+            keys_rs = left.data().contentRectScale();
+        }
+
+        {
+            var scroll = dvui.scrollArea(@src(), .{ .scroll_info = &self.scroll_info }, .{ .expand = .both });
+            defer scroll.deinit();
+
+            var grid = dvui.box(@src(), .{ .dir = .horizontal }, .{
+                .min_size_content = .{ .w = self.visualWidth(), .h = self.visualHeight() },
+                .expand = .both,
+            });
+
+            defer grid.deinit();
+
+            const rs = grid.data().contentRectScale();
+            self.handleInput(grid.data(), rs);
+            self.draw(grid, rs);
+        }
+
+        self.drawNoteNames(keys_rs);
+    }
+
+    fn rowToPitch(self: *PianoRoll, row: u32) u7 {
+        _ = self;
+        return top_pitch - @as(u7, @intCast(row));
+    }
+
+    pub fn itemAt(self: *PianoRoll, row: u32, col: u32) ?usize {
+        return self.noteAt(self.rowToPitch(row), col);
+    }
+
+    pub fn getSpan(self: *PianoRoll, i: usize) griddrag.Span {
+        const note = &self.midi_track.notes.items[i];
+        return .{ .row = top_pitch - note.pitch, .start = self.stepsToPositions(note.start), .len = self.stepsToPositions(note.duration) };
+    }
+
+    pub fn positionsToSteps(self: *PianoRoll, positions: u32) u32 {
+        return positions * self.project.steps_per_beat / self.positions_per_beat;
+    }
+
+    pub fn stepsToPositions(self: *PianoRoll, steps: u32) u32 {
+        return steps * self.positions_per_beat / self.project.steps_per_beat;
+    }
+
+    pub fn setSpan(self: *PianoRoll, i: usize, span: griddrag.Span) usize {
+        var note = self.midi_track.notes.orderedRemove(i);
+        note.pitch = self.rowToPitch(span.row);
+        note.start = self.positionsToSteps(span.start);
+        note.duration = self.positionsToSteps(span.len);
+        self.recalculateBeats();
+        return self.addNote(note).?;
+    }
+
+    pub fn createAt(self: *PianoRoll, row: u32, col: u32, len: u32) ?usize {
+        return self.addNote(.{
+            .pitch = self.rowToPitch(row),
+            .start = self.positionsToSteps(col),
+            .duration = self.positionsToSteps(len),
+            .velocity = 1,
+        });
+    }
+
+    pub fn remove(self: *PianoRoll, i: usize) void {
+        self.removeNote(i);
+    }
+
+    fn handleInput(self: *PianoRoll, wd: *dvui.WidgetData, rs: dvui.RectScale) void {
+        const grid: griddrag.Grid = .{
+            .cell_w = self.cell_w,
+            .cell_h = self.cell_h,
+            .cols = self.beats * self.positions_per_beat,
+            .rows = self.rows,
+        };
+        self.drag.handleInput(self, grid, wd, rs);
+    }
+
+    fn draw(self: *PianoRoll, grid: *dvui.BoxWidget, rs: dvui.RectScale) void {
+        // TODO: Have this not completely override the cursor. Make it more modular/extensible or whatever
+        if (self.drag.kind == .Resize) {
+            dvui.cursorSet(.arrow_w_e);
+        } else if (self.drag.kind == .Move) {
+            dvui.cursorSet(.arrow_all);
+        } else {
+            dvui.cursorSet(.arrow);
+        }
+
+        const W = self.visualWidth();
+        const H = self.visualHeight();
+
+        // Row backgrounds: darker for black keys, a line under each C
+        for (0..self.rows) |r| {
+            const pitch = top_pitch - @as(u8, @intCast(r));
+            const y = @as(f32, @floatFromInt(r)) * self.cell_h;
+            const bg: dvui.Color = if (self.isBlackKey(pitch)) drawing.DAWColors.BLACK_KEY_COLOR else drawing.DAWColors.WHITE_KEY_COLOR;
+
+            drawing.fillRect(rs, 0, y, W, self.cell_h, bg);
+            if (pitch % 12 == 0) drawing.fillRect(rs, 0, y + self.cell_h - 1, W, 1, .{ .r = 95, .g = 95, .b = 110, .a = 255 });
+        }
+
+        // Vertical grid lines: bright on beats, faint on 16ths
+        // Brighter on measures
+        const positions_per_measure = self.project.time_signature.beatsPerMeasure() * self.positions_per_beat;
+        const steps_per_measure = self.project.time_signature.beatsPerMeasure() * self.project.steps_per_beat;
+
+        for (0..self.beats * self.positions_per_beat + 1) |s| {
+            const x = @as(f32, @floatFromInt(s)) * self.cell_w;
+            var c: dvui.Color = undefined;
+            if (s % positions_per_measure == 0) {
+                c = .{ .r = 140, .g = 140, .b = 145, .a = 255 };
+            } else if (s % self.positions_per_beat == 0) {
+                c = .{ .r = 90, .g = 90, .b = 105, .a = 255 };
+            } else {
+                c = .{ .r = 62, .g = 62, .b = 72, .a = 255 };
+            }
+            drawing.fillRect(rs, x, 0, 1, H, c);
+        }
+
+        // Notes
+        for (self.midi_track.notes.items[0..self.midi_track.notes.items.len]) |n| {
+            const x = @as(f32, @floatFromInt(self.stepsToPositions(n.start))) * self.cell_w;
+            const y = @as(f32, @floatFromInt(top_pitch - n.pitch)) * self.cell_h;
+            const w = @as(f32, @floatFromInt(self.stepsToPositions(n.duration))) * self.cell_w;
+            drawing.fillRect(rs, x + 1, y + 1, w - 2, self.cell_h - 2, drawing.DAWColors.NOTE_COLOR);
+        }
+
+        // HACK: slow as shit, but optimize later
+
+        var playhead_draw_offset: u32 = 0;
+        var do_draw_playhead = false;
+        for1: for (self.project.tracks.items) |track| {
+            for (track.clips.items) |clip| {
+                if (clip.parent == self.midi_track and clip.start * steps_per_measure <= self.project.playhead_pos) {
+                    do_draw_playhead = true;
+                    playhead_draw_offset = clip.start * steps_per_measure;
+                    break :for1;
+                }
+            }
+        }
+
+        // Playhead
+        if (do_draw_playhead)
+            drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos -| playhead_draw_offset)) / @as(f32, @floatFromInt(self.project.steps_per_beat)) * @as(f32, @floatFromInt(self.positions_per_beat)) * self.cell_w, 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
+        _ = grid;
+    }
+
+    fn drawNoteNames(self: *PianoRoll, rs: dvui.RectScale) void {
+        const prev_clip = dvui.clip(rs.r);
+        defer dvui.clipSet(prev_clip);
+
+        const scroll_y = self.scroll_info.viewport.y;
+        const font = dvui.themeGet().font_mono;
+
+        for (0..self.rows) |r| {
+            const pitch = top_pitch - @as(u8, @intCast(r));
+            const y = @as(f32, @floatFromInt(r)) * self.cell_h - scroll_y;
+
+            const name_rs = dvui.RectScale{
+                .r = rs.rectToPhysical(.{ .x = 2, .y = y, .w = 30, .h = self.cell_h }),
+                .s = rs.s,
+            };
+            var text_buf: [32]u8 = undefined;
+            const written = std.fmt.bufPrint(&text_buf, "{s}{}", .{ noteName(pitch), @divFloor(pitch, 12) }) catch blk: {
+                @memcpy(text_buf[0..5], "error");
+                break :blk &text_buf;
+            };
+            drawing.drawText(name_rs, written, font, .white);
+        }
+    }
+};

@@ -1,0 +1,21 @@
+.{
+    .name = .DAW,
+    .version = "0.0.0",
+    .fingerprint = 0x94bf461d4f4d91e5,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .dvui = .{
+            .url = "git+https://github.com/david-vanderson/dvui?ref=main#23873e6c71a6bbcb23e22d7338e0302d1133d3af",
+            .hash = "dvui-0.6.0-dev-AQFJmU8kBAFU_boOfRXqWzNzYKlp0QNcDdL3JONR7Ro9",
+        },
+        .zaudio = .{
+            .url = "git+https://github.com/zig-gamedev/zaudio.git#2823eee6d1081703a282e43d1a9439dd1b1ef2d0",
+            .hash = "zaudio-0.11.0-dev-_M-91hV9QQDDAxcE4rPrEU90b3yiP25XYL1215u9M4sj",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
