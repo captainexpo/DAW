@@ -38,6 +38,8 @@ pub const Grid = struct {
 
 pub const DragKind = enum { None, Move, Resize };
 
+pub const ScrollKind = enum { vertical, horizontal };
+
 pub fn GridDrag(comptime Handle: type) type {
     return struct {
         const Self = @This();
@@ -93,6 +95,17 @@ pub fn GridDrag(comptime Handle: type) type {
                                 }
                                 if (self.right_down and in_bounds and self.kind == .None) erase(ctx, row, col);
                             },
+                            .wheel_y => |amount| {
+                                if (me.mod.control()) {
+                                    e.handle(@src(), wd);
+                                    ctx.handleScroll(amount, .horizontal);
+                                } else if (me.mod.alt()) {
+                                    e.handle(@src(), wd);
+                                    ctx.handleScroll(amount, .vertical);
+                                }
+                            },
+                            .wheel_x => |amount| { _ = amount; },
+
                             else => {},
                         }
                     },

@@ -29,8 +29,16 @@ fn noteLessThan(_: void, a: data.Note, b: data.Note) bool {
 pub const PianoRoll = struct {
     const top_pitch: u7 = 127; // B5 (MIDI), bottom row is C3 = 48
     const bottom_pitch: u7 = 0;
-    cell_w: f32 = 20,
-    cell_h: f32 = 14,
+
+    cell_start_w: f32 = 20,
+    cell_start_h: f32 = 14,
+
+    // cell_w: f32 = 20,
+    // cell_h: f32 = 14,
+
+    zoom: struct { w: f32, h: f32 } = .{ .w = 2, .h = 2},
+
+
     positions_per_beat: u32 = 4,
     beats: u32 = 16,
     rows: u32 = @as(u32, top_pitch) - bottom_pitch + 1, // full MIDI range
@@ -63,6 +71,9 @@ pub const PianoRoll = struct {
             else => false,
         };
     }
+
+    pub inline fn cell_w(self: PianoRoll) f32 { return self.cell_start_w * self.zoom.w; }
+    pub inline fn cell_h(self: PianoRoll) f32 { return self.cell_start_h * self.zoom.h; }
 
     fn noteAt(self: *PianoRoll, pitch: u8, step: u32) ?usize {
         for (self.midi_track.notes.items[0..self.midi_track.notes.items.len], 0..) |n, i| {
@@ -105,10 +116,10 @@ pub const PianoRoll = struct {
     }
 
     pub inline fn visualWidth(self: *PianoRoll) f32 {
-        return @as(f32, @floatFromInt(self.beats * self.positions_per_beat)) * self.cell_w;
+        return @as(f32, @floatFromInt(self.beats * self.positions_per_beat)) * self.cell_w();
     }
     pub inline fn visualHeight(self: *PianoRoll) f32 {
-        return @as(f32, @floatFromInt(self.rows)) * self.cell_h;
+        return @as(f32, @floatFromInt(self.rows)) * self.cell_h();
     }
 
     pub fn recalculateBeats(self: *PianoRoll) void {
@@ -169,6 +180,20 @@ pub const PianoRoll = struct {
         return .{ .row = top_pitch - note.pitch, .start = self.stepsToPositions(note.start), .len = self.stepsToPositions(note.duration) };
     }
 
+
+    pub fn handleScroll(self: *PianoRoll, amount: f32, scrollType: griddrag.ScrollKind) void {
+        const notches = amount / dvui.scroll_speed;
+        const factor = std.math.pow(f32, 1.1, notches);
+        switch (scrollType) {
+            .horizontal => {
+                self.zoom.w *= factor;
+            },
+            .vertical => {
+                self.zoom.h *= factor;
+            }
+        }
+    }
+
     pub fn positionsToSteps(self: *PianoRoll, positions: u32) u32 {
         return positions * self.project.steps_per_beat / self.positions_per_beat;
     }
@@ -205,8 +230,8 @@ pub const PianoRoll = struct {
 
     fn handleInput(self: *PianoRoll, wd: *dvui.WidgetData, rs: dvui.RectScale) void {
         const grid: griddrag.Grid = .{
-            .cell_w = self.cell_w,
-            .cell_h = self.cell_h,
+            .cell_w = self.cell_w(),
+            .cell_h = self.cell_h(),
             .cols = self.beats * self.positions_per_beat,
             .rows = self.rows,
         };
@@ -229,11 +254,11 @@ pub const PianoRoll = struct {
         // Row backgrounds: darker for black keys, a line under each C
         for (0..self.rows) |r| {
             const pitch = top_pitch - @as(u8, @intCast(r));
-            const y = @as(f32, @floatFromInt(r)) * self.cell_h;
+            const y = @as(f32, @floatFromInt(r)) * self.cell_h();
             const bg: dvui.Color = if (self.isBlackKey(pitch)) drawing.DAWColors.BLACK_KEY_COLOR else drawing.DAWColors.WHITE_KEY_COLOR;
 
-            drawing.fillRect(rs, 0, y, W, self.cell_h, bg);
-            if (pitch % 12 == 0) drawing.fillRect(rs, 0, y + self.cell_h - 1, W, 1, .{ .r = 95, .g = 95, .b = 110, .a = 255 });
+            drawing.fillRect(rs, 0, y, W, self.cell_h(), bg);
+            if (pitch % 12 == 0) drawing.fillRect(rs, 0, y + self.cell_h() - 1, W, 1, .{ .r = 95, .g = 95, .b = 110, .a = 255 });
         }
 
         // Vertical grid lines: bright on beats, faint on 16ths
@@ -242,7 +267,7 @@ pub const PianoRoll = struct {
         const steps_per_measure = self.project.time_signature.beatsPerMeasure() * self.project.steps_per_beat;
 
         for (0..self.beats * self.positions_per_beat + 1) |s| {
-            const x = @as(f32, @floatFromInt(s)) * self.cell_w;
+            const x = @as(f32, @floatFromInt(s)) * self.cell_w();
             var c: dvui.Color = undefined;
             if (s % positions_per_measure == 0) {
                 c = .{ .r = 140, .g = 140, .b = 145, .a = 255 };
@@ -256,10 +281,10 @@ pub const PianoRoll = struct {
 
         // Notes
         for (self.midi_track.notes.items[0..self.midi_track.notes.items.len]) |n| {
-            const x = @as(f32, @floatFromInt(self.stepsToPositions(n.start))) * self.cell_w;
-            const y = @as(f32, @floatFromInt(top_pitch - n.pitch)) * self.cell_h;
-            const w = @as(f32, @floatFromInt(self.stepsToPositions(n.duration))) * self.cell_w;
-            drawing.fillRect(rs, x + 1, y + 1, w - 2, self.cell_h - 2, drawing.DAWColors.NOTE_COLOR);
+            const x = @as(f32, @floatFromInt(self.stepsToPositions(n.start))) * self.cell_w();
+            const y = @as(f32, @floatFromInt(top_pitch - n.pitch)) * self.cell_h();
+            const w = @as(f32, @floatFromInt(self.stepsToPositions(n.duration))) * self.cell_w();
+            drawing.fillRect(rs, x + 1, y + 1, w - 2, self.cell_h() - 2, drawing.DAWColors.NOTE_COLOR);
         }
 
         // HACK: slow as shit, but optimize later
@@ -280,7 +305,7 @@ pub const PianoRoll = struct {
 
         // Playhead
         if (do_draw_playhead)
-            drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos -| playhead_draw_offset)) / @as(f32, @floatFromInt(self.project.steps_per_beat)) * @as(f32, @floatFromInt(self.positions_per_beat)) * self.cell_w, 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
+            drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos -| playhead_draw_offset)) / @as(f32, @floatFromInt(self.project.steps_per_beat)) * @as(f32, @floatFromInt(self.positions_per_beat)) * self.cell_w(), 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
         _ = grid;
     }
 
@@ -293,10 +318,13 @@ pub const PianoRoll = struct {
 
         for (0..self.rows) |r| {
             const pitch = top_pitch - @as(u8, @intCast(r));
-            const y = @as(f32, @floatFromInt(r)) * self.cell_h - scroll_y;
+            if (self.cell_h() <= font.size * 2 and pitch % 12 != 0) {
+                continue;
+            }
+            const y = @as(f32, @floatFromInt(r)) * self.cell_h() - scroll_y;
 
             const name_rs = dvui.RectScale{
-                .r = rs.rectToPhysical(.{ .x = 2, .y = y, .w = 30, .h = self.cell_h }),
+                .r = rs.rectToPhysical(.{ .x = 2, .y = y + self.cell_h() / 2 - font.size / 2, .w = 30, .h = self.cell_h() }),
                 .s = rs.s,
             };
             var text_buf: [32]u8 = undefined;

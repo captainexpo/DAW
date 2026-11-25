@@ -16,8 +16,11 @@ pub const TrackArrange = struct {
 
     scroll_info: dvui.ScrollInfo = .{ .horizontal = .auto, .vertical = .auto },
 
-    track_h: f32 = 100,
-    measure_w: f32 = 50,
+
+    track_h_start: f32 = 100,
+    measure_w_start: f32 = 50,
+
+    zoom: struct {w: f32, h: f32} = .{ .w = 1, .h = 1},
 
     measures: u32 = 100,
 
@@ -41,12 +44,15 @@ pub const TrackArrange = struct {
     }
 
     pub inline fn visualWidth(self: *TrackArrange) f32 {
-        return @as(f32, @floatFromInt(self.measures)) * self.measure_w;
+        return @as(f32, @floatFromInt(self.measures)) * self.measure_w();
     }
 
     pub inline fn visualHeight(self: *TrackArrange) f32 {
-        return @as(f32, @floatFromInt(self.project.track_map.count())) * self.track_h;
+        return @as(f32, @floatFromInt(self.project.track_map.count())) * self.track_h();
     }
+
+    pub inline fn track_h(self: TrackArrange) f32 { return self.track_h_start * self.zoom.h; }
+    pub inline fn measure_w(self: TrackArrange) f32 { return self.measure_w_start * self.zoom.w; }
 
     pub fn trackArranger(self: *TrackArrange) void {
         var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .vertical });
@@ -137,6 +143,19 @@ pub const TrackArrange = struct {
         return res.clip_move orelse i;
     }
 
+    pub fn handleScroll(self: *TrackArrange, amount: f32, scrollType: griddrag.ScrollKind) void {
+        const notches = amount / dvui.scroll_speed;
+        const factor = std.math.pow(f32, 1.1, notches);
+        switch (scrollType) {
+            .horizontal => {
+                self.zoom.w *= factor;
+            },
+            .vertical => {
+                self.zoom.h *= factor;
+            }
+        }
+    }
+
     pub fn createAt(self: *TrackArrange, row: u32, col: u32, len: u32) ?ClipHandle {
         if (self.selected_clip == null) return null;
 
@@ -175,8 +194,8 @@ pub const TrackArrange = struct {
 
     fn handleInput(self: *TrackArrange, wd: *dvui.WidgetData, rs: dvui.RectScale) void {
         const grid: griddrag.Grid = .{
-            .cell_w = self.measure_w,
-            .cell_h = self.track_h,
+            .cell_w = self.measure_w(),
+            .cell_h = self.track_h(),
             .cols = self.measures,
             .rows = @truncate(self.project.track_map.count()),
         };
@@ -199,19 +218,19 @@ pub const TrackArrange = struct {
         // Track backgrounds
         for (self.track_arrange_order.items, 0..) |track, row| {
             _ = track;
-            const y = @as(f32, @floatFromInt(row)) * self.track_h;
+            const y = @as(f32, @floatFromInt(row)) * self.track_h();
             const bg: dvui.Color = if (row % 2 == 0)
                 .{ .r = 36, .g = 36, .b = 42, .a = 255 }
             else
                 .{ .r = 50, .g = 50, .b = 58, .a = 255 };
-            drawing.fillRect(rs, 0, y, W, self.track_h, bg);
+            drawing.fillRect(rs, 0, y, W, self.track_h(), bg);
             drawing.fillRect(rs, 0, y, W, 1, drawing.DAWColors.WHITE_KEY_COLOR);
-            drawing.fillRect(rs, 0, y + self.track_h, W, 1, drawing.DAWColors.WHITE_KEY_COLOR);
+            drawing.fillRect(rs, 0, y + self.track_h(), W, 1, drawing.DAWColors.WHITE_KEY_COLOR);
         }
 
         // Measure lines
         for (0..self.measures + 1) |measure| {
-            const x = @as(f32, @floatFromInt(measure)) * self.measure_w;
+            const x = @as(f32, @floatFromInt(measure)) * self.measure_w();
             drawing.fillRect(rs, x, 0, 1, H, drawing.DAWColors.WHITE_KEY_COLOR);
         }
 
@@ -219,16 +238,16 @@ pub const TrackArrange = struct {
         for (self.track_arrange_order.items, 0..) |track, i| {
             const trackobj = self.project.track_map.get(track).?;
             for (trackobj.clips.items) |*clip| {
-                const x = @as(f32, @floatFromInt(clip.start)) * self.measure_w;
-                const y = @as(f32, @floatFromInt(i)) * self.track_h;
-                const w = @as(f32, @floatFromInt(clip.duration)) * self.measure_w;
+                const x = @as(f32, @floatFromInt(clip.start)) * self.measure_w();
+                const y = @as(f32, @floatFromInt(i)) * self.track_h();
+                const w = @as(f32, @floatFromInt(clip.duration)) * self.measure_w();
 
-                self.drawClip(rs, trackobj, clip, i, x + 1, y + 1, w - 2, self.track_h - 2);
+                self.drawClip(rs, trackobj, clip, i, x + 1, y + 1, w - 2, self.track_h() - 2);
             }
         }
 
         // Playhead
-        drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos)) / (@as(f32, @floatFromInt(self.project.steps_per_beat)) * @as(f32, @floatFromInt(self.project.time_signature.beatsPerMeasure()))) * self.measure_w, 0, 2, H, .{ .r = 255, .g = 90, .b = 90, .a = 255 });
+        drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos)) / (@as(f32, @floatFromInt(self.project.steps_per_beat)) * @as(f32, @floatFromInt(self.project.time_signature.beatsPerMeasure()))) * self.measure_w(), 0, 2, H, .{ .r = 255, .g = 90, .b = 90, .a = 255 });
 
         _ = grid;
     }
@@ -272,9 +291,9 @@ pub const TrackArrange = struct {
         // Draw note preview
         for (clip.parent.notes.items, 0..) |note, i| {
             _ = i;
-            const local_x = @as(f32, @floatFromInt(note.start)) / steps_per_measure * self.measure_w;
+            const local_x = @as(f32, @floatFromInt(note.start)) / steps_per_measure * self.measure_w();
             if (local_x >= content_rect.w) break; // sorted, so the rest are past the edge too
-            var notew = @as(f32, @floatFromInt(note.duration)) / steps_per_measure * self.measure_w;
+            var notew = @as(f32, @floatFromInt(note.duration)) / steps_per_measure * self.measure_w();
             notew = @min(notew, content_rect.w - local_x);
             const noteh = content_rect.h / pitch_range;
             const notey = y + (1 - @as(f32, @floatFromInt(note.pitch - lowest_pitch)) / pitch_range) * content_rect.h - noteh;
