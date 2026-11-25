@@ -39,7 +39,7 @@ pub const PianoRoll = struct {
     zoom: struct { w: f32, h: f32 } = .{ .w = 2, .h = 2},
 
 
-    positions_per_beat: u32 = 4,
+    positions_per_quarter: u32 = 4,
     beats: u32 = 16,
     rows: u32 = @as(u32, top_pitch) - bottom_pitch + 1, // full MIDI range
     min_beats: u32 = 16,
@@ -116,7 +116,7 @@ pub const PianoRoll = struct {
     }
 
     pub inline fn visualWidth(self: *PianoRoll) f32 {
-        return @as(f32, @floatFromInt(self.beats * self.positions_per_beat)) * self.cell_w();
+        return @as(f32, @floatFromInt(self.beats * self.positions_per_quarter)) * self.cell_w();
     }
     pub inline fn visualHeight(self: *PianoRoll) f32 {
         return @as(f32, @floatFromInt(self.rows)) * self.cell_h();
@@ -125,7 +125,7 @@ pub const PianoRoll = struct {
     pub fn recalculateBeats(self: *PianoRoll) void {
         var longest: u32 = 0;
         for (self.midi_track.notes.items) |*note| {
-            const e = note.end() / self.project.steps_per_beat;
+            const e = note.end() / self.project.steps_per_quarter;
             if (e > longest) longest = e;
         }
         self.beats = @max(self.min_beats, longest + 4);
@@ -195,11 +195,11 @@ pub const PianoRoll = struct {
     }
 
     pub fn positionsToSteps(self: *PianoRoll, positions: u32) u32 {
-        return positions * self.project.steps_per_beat / self.positions_per_beat;
+        return positions * self.project.steps_per_quarter / self.positions_per_quarter;
     }
 
     pub fn stepsToPositions(self: *PianoRoll, steps: u32) u32 {
-        return steps * self.positions_per_beat / self.project.steps_per_beat;
+        return steps * self.positions_per_quarter / self.project.steps_per_quarter;
     }
 
     pub fn setSpan(self: *PianoRoll, i: usize, span: griddrag.Span) usize {
@@ -232,7 +232,7 @@ pub const PianoRoll = struct {
         const grid: griddrag.Grid = .{
             .cell_w = self.cell_w(),
             .cell_h = self.cell_h(),
-            .cols = self.beats * self.positions_per_beat,
+            .cols = self.beats * self.positions_per_quarter,
             .rows = self.rows,
         };
         self.drag.handleInput(self, grid, wd, rs);
@@ -258,23 +258,24 @@ pub const PianoRoll = struct {
             const bg: dvui.Color = if (self.isBlackKey(pitch)) drawing.DAWColors.BLACK_KEY_COLOR else drawing.DAWColors.WHITE_KEY_COLOR;
 
             drawing.fillRect(rs, 0, y, W, self.cell_h(), bg);
-            if (pitch % 12 == 0) drawing.fillRect(rs, 0, y + self.cell_h() - 1, W, 1, .{ .r = 95, .g = 95, .b = 110, .a = 255 });
+            if (pitch % 12 == 0) drawing.fillRect(rs, 0, y + self.cell_h() - 1, W, 1, drawing.DAWColors.OCTAVE_LINE_COLOR);
         }
 
         // Vertical grid lines: bright on beats, faint on 16ths
         // Brighter on measures
-        const positions_per_measure = self.project.time_signature.beatsPerMeasure() * self.positions_per_beat;
-        const steps_per_measure = self.project.time_signature.beatsPerMeasure() * self.project.steps_per_beat;
+        const steps_per_measure = self.project.time_signature.stepsPerMeasure(self.project.steps_per_quarter);
+        const steps_per_beat = self.project.time_signature.stepsPerBeat(self.project.steps_per_quarter);
 
-        for (0..self.beats * self.positions_per_beat + 1) |s| {
+        for (0..self.beats * self.positions_per_quarter + 1) |s| {
             const x = @as(f32, @floatFromInt(s)) * self.cell_w();
+            const step = self.positionsToSteps(@intCast(s));
             var c: dvui.Color = undefined;
-            if (s % positions_per_measure == 0) {
-                c = .{ .r = 140, .g = 140, .b = 145, .a = 255 };
-            } else if (s % self.positions_per_beat == 0) {
-                c = .{ .r = 90, .g = 90, .b = 105, .a = 255 };
+            if (step % steps_per_measure == 0) {
+                c = drawing.DAWColors.MEASURE_LINE_COLOR;
+            } else if (step % steps_per_beat == 0) {
+                c = drawing.DAWColors.BEAT_LINE_COLOR;
             } else {
-                c = .{ .r = 62, .g = 62, .b = 72, .a = 255 };
+                c = drawing.DAWColors.STEP_LINE_COLOR;
             }
             drawing.fillRect(rs, x, 0, 1, H, c);
         }
@@ -305,7 +306,7 @@ pub const PianoRoll = struct {
 
         // Playhead
         if (do_draw_playhead)
-            drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos -| playhead_draw_offset)) / @as(f32, @floatFromInt(self.project.steps_per_beat)) * @as(f32, @floatFromInt(self.positions_per_beat)) * self.cell_w(), 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
+            drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos -| playhead_draw_offset)) / @as(f32, @floatFromInt(self.project.steps_per_quarter)) * @as(f32, @floatFromInt(self.positions_per_quarter)) * self.cell_w(), 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
         _ = grid;
     }
 
@@ -332,7 +333,7 @@ pub const PianoRoll = struct {
                 @memcpy(text_buf[0..5], "error");
                 break :blk &text_buf;
             };
-            drawing.drawText(name_rs, written, font, .white);
+            drawing.drawText(name_rs, written, font, drawing.DAWColors.TEXT_COLOR);
         }
     }
 };

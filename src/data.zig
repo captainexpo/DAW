@@ -15,13 +15,23 @@ pub const PPQ: u32 = 960;
 pub const ClipRef = usize;
 
 pub const TimeSignature = struct {
-    per_measure: u32 = 4, // 4 beats per measure
-    note: u32 = 4, // Quarter note gets the beat
+    per_measure: u32 = 4, // numerator: notes per measure
+    note: u32 = 4, // denominator: which note value gets counted (4 = quarter, 8 = eighth)
 
-    pub fn beatsPerMeasure(self: TimeSignature) u32 {
-        if (self.per_measure % 3 == 0 and self.per_measure > 3)
-            return self.per_measure / 3;
-        return self.per_measure;
+    /// Steps in one denominator note (e.g. an eighth is half a quarter)
+    pub fn stepsPerUnit(self: TimeSignature, steps_per_quarter: u32) u32 {
+        return steps_per_quarter * 4 / self.note;
+    }
+
+    pub fn stepsPerMeasure(self: TimeSignature, steps_per_quarter: u32) u32 {
+        return self.per_measure * self.stepsPerUnit(steps_per_quarter);
+    }
+
+    /// Steps between beat lines. Compound meters (6/8, 9/8, 12/8) are felt
+    /// in dotted groups of three.
+    pub fn stepsPerBeat(self: TimeSignature, steps_per_quarter: u32) u32 {
+        const unit = self.stepsPerUnit(steps_per_quarter);
+        return if (self.per_measure % 3 == 0 and self.per_measure > 3) unit * 3 else unit;
     }
 };
 
@@ -83,7 +93,7 @@ pub const Project = struct {
 
     playhead_pos: u32 = 0, // in steps
 
-    steps_per_beat: u32 = 16,
+    steps_per_quarter: u32 = 16,
 
     largest_clipid: ClipId = 0,
     largest_trackid: TrackId = 0,

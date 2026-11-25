@@ -50,9 +50,9 @@ fn renderTabPanel() !void {
     var panel = dvui.box(@src(), .{}, .{ .expand = .both, .background = true, .border = .all(1) });
     defer panel.deinit();
     {
-        // samples -> steps: step = sample * bpm * steps_per_beat / (60 * SR)
+        // samples -> steps: step = sample * bpm * steps_per_quarter / (60 * SR)
         const sample: f64 = @floatFromInt(engine.status.playhead_sample.load(.monotonic));
-        const spb: f64 = @floatFromInt(project.steps_per_beat);
+        const spb: f64 = @floatFromInt(project.steps_per_quarter);
         const sr: f64 = @floatFromInt(project.SR);
         project.playhead_pos = @intFromFloat(sample * project.tempo * spb / (60.0 * sr));
     }
@@ -64,6 +64,88 @@ fn renderTabPanel() !void {
             _ = track_arranger.trackArranger();
         },
     }
+}
+
+const numberStrings = genNumberStrings(1, 21);
+
+fn genNumberStrings(comptime start: u32, comptime end: u32) [end - start][:0]const u8 {
+    var k: [end - start][:0]const u8 = undefined;
+    inline for (start..end, 0..) |n, i| {
+        k[i] = std.fmt.comptimePrint("{d}", .{n});
+    }
+    return k;
+}
+
+pub fn renderProjectSettings() !dvui.App.Result {
+    // Tempo (BPM)
+    // Time Signature
+    // Piano roll grid steps
+
+    // Time signature entry
+    {
+        var vbox = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .horizontal});
+        defer vbox.deinit();
+
+        dvui.label(@src(), "Key Signature", .{}, .{ .gravity_x = 0.5, .font = dvui.Font.theme(.heading)});
+        // Numerator
+        var numbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal});
+        var dd: dvui.DropdownWidget = undefined;
+
+        dvui.label(@src(), "Beats per Measure", .{}, .{ .gravity_y = 0.5 });
+
+        dd.init(
+            @src(),
+            .{ .selected_index = project.time_signature.per_measure - 1, .label = numberStrings[project.time_signature.per_measure - 1] },
+            .{ .min_size_content = .{ .w = 100 }, .gravity_x = 1 },
+        );
+        if (dd.dropped()) {
+            for (1..20, 0..) |num, i| {
+                if (dd.addChoiceLabel(numberStrings[i])) {
+                    project.time_signature.per_measure = @intCast(num);
+                }
+            }
+        }
+        dd.deinit();
+        numbox.deinit();
+
+        // Denominator
+        var denbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+        dvui.label(@src(), "Beat Subdivision", .{}, .{ .gravity_y = 0.5 });
+        dd = undefined;
+        dd.init(
+            @src(),
+            .{ .selected_index = @ctz(project.time_signature.note), .label = numberStrings[project.time_signature.note - 1] },
+            .{ .min_size_content = .{ .w = 100 }, .gravity_x = 1 },
+        );
+
+        if (dd.dropped()) {
+            inline for (comptime [_]u32{ 1, 2, 4, 8, 16 }) |num| {
+                if (dd.addChoiceLabel(numberStrings[num - 1])) {
+                    project.time_signature.note = @intCast(num);
+                }
+            }
+        }
+        dd.deinit();
+        denbox.deinit();
+    }
+
+    // Tempo entry
+    {
+        var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{});
+        defer hbox.deinit();
+
+        dvui.label(@src(), "Tempo (BPM)", .{}, .{ .gravity_y = 0.5 });
+
+        const TempoType = @TypeOf(project.tempo);
+        var value: TempoType = undefined;
+        var cur_tempo_str: [10]u8 = undefined;
+        const result = dvui.textEntryNumber(@src(), TempoType, .{ .value = &value, .min = 0, .max = 500, .show_min_max = true, .text = try std.fmt.bufPrint(cur_tempo_str[0..], "{}", .{project.tempo}) }, .{});
+        if (result.changed and result.value == .Valid) {
+            project.tempo = result.value.Valid;
+        }
+    }
+
+    return .ok;
 }
 
 pub fn UITask() !dvui.App.Result {
@@ -94,6 +176,18 @@ pub fn UITask() !dvui.App.Result {
         }
         if (dvui.button(@src(), "Undo", .{}, .{})) {
             _ = project.undo(gpa_alloc);
+        }
+        const uniqId = dvui.parentGet().extendId(@src(), 0);
+        const show_pop_win: *bool = dvui.dataGetPtrDefault(null, uniqId, "show_pop_win", bool, false);
+        const popped: *bool = dvui.dataGetPtrDefault(null, uniqId, "popped", bool, false);
+
+        if (dvui.button(@src(), "Project Settings", .{}, .{})) {
+            show_pop_win.* = !show_pop_win.*;
+        }
+        if (show_pop_win.*) {
+            var win = dvui.popWindow(@src(), .{ .title = "Project Settings", .open_flag = show_pop_win, .pop_flag = popped }, .{ .min_size_content = .{ .w = 300, .h = 600 } });
+            if (try renderProjectSettings() == .close) return .close;
+            defer win.deinit();
         }
     }
     // Step sequencer row
@@ -194,6 +288,7 @@ pub fn appInit(win: *dvui.Window) !void {
     try audio_device.start();
 
     const trackid = try project.addTrack(gpa_alloc, try .init(gpa_alloc, &audio.synth));
+    _ = try project.addTrack(gpa_alloc, try .init(gpa_alloc, &audio.synth));
     const clip = try project.addClip(gpa_alloc, try .init(gpa_alloc));
     const clipPtr = project.clip_map.get(clip) orelse return error.ClipNotFound;
     _ = try project.track_map.get(trackid).?.addClip(gpa_alloc, clipPtr);

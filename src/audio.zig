@@ -35,17 +35,17 @@ fn eventLessThan(_: void, a: Event, b: Event) bool {
     return a.sample < b.sample;
 }
 
-fn stepToSample(step: u64, bpm: f64, steps_per_beat: u32, sample_rate: u32) u64 {
+fn stepToSample(step: u64, bpm: f64, steps_per_quarter: u32, sample_rate: u32) u64 {
     const k: f64 = @floatFromInt(step);
     const fs: f64 = @floatFromInt(sample_rate);
-    const spb: f64 = @floatFromInt(steps_per_beat);
+    const spb: f64 = @floatFromInt(steps_per_quarter);
     return @intFromFloat(@round(60.0 * fs * k / (bpm * spb)));
 }
 
 pub fn buildEventList(project: *data.Project, track: *data.Track, allocator: std.mem.Allocator) !*EventList {
     var events: std.ArrayList(Event) = .empty;
 
-    const steps_per_measure = project.time_signature.beatsPerMeasure() * project.steps_per_beat;
+    const steps_per_measure = project.time_signature.stepsPerMeasure(project.steps_per_quarter);
 
     for (track.clips.items) |clip| {
         const clip_start = clip.start * steps_per_measure; // if start is in measures
@@ -56,13 +56,13 @@ pub fn buildEventList(project: *data.Project, track: *data.Track, allocator: std
             const rel_end = @min(note.end(), clip_steps);
 
             try events.append(allocator, .{
-                .sample = stepToSample(clip_start + note.start, project.tempo, project.steps_per_beat, project.SR),
+                .sample = stepToSample(clip_start + note.start, project.tempo, project.steps_per_quarter, project.SR),
                 .kind = .on,
                 .pitch = note.pitch,
                 .velocity = note.velocity,
             });
             try events.append(allocator, .{
-                .sample = stepToSample(clip_start + rel_end, project.tempo, project.steps_per_beat, project.SR),
+                .sample = stepToSample(clip_start + rel_end, project.tempo, project.steps_per_quarter, project.SR),
                 .kind = .off,
                 .pitch = note.pitch,
                 .velocity = note.velocity,

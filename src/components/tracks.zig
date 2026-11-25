@@ -26,6 +26,9 @@ pub const TrackArrange = struct {
 
     selected_clip: ?*data.MidiClip = null,
 
+    // Row (index into track_arrange_order) of the track header being dragged
+    header_drag: ?usize = null,
+
     pub fn init(project: *data.Project, allocator: std.mem.Allocator) TrackArrange {
         var order = std.ArrayList(data.TrackId).empty;
         var iter = project.track_map.keyIterator();
@@ -68,6 +71,7 @@ pub const TrackArrange = struct {
             });
             defer left.deinit();
             keys_rs = left.data().contentRectScale();
+            self.handleHeaderInput(left.data(), keys_rs);
         }
 
         {
@@ -84,6 +88,94 @@ pub const TrackArrange = struct {
             const rs = grid.data().contentRectScale();
             self.handleInput(grid.data(), rs);
             self.draw(grid, rs);
+        }
+
+        self.drawHeaders(keys_rs);
+    }
+
+    // Header row under a y coordinate local to the header panel (accounts for vertical scroll)
+    fn headerRowAt(self: *TrackArrange, y: f32) ?usize {
+        const content_y = y + self.scroll_info.viewport.y;
+        if (content_y < 0) return null;
+        const row: usize = @intFromFloat(@floor(content_y / self.track_h()));
+        if (row >= self.track_arrange_order.items.len) return null;
+        return row;
+    }
+
+    fn handleHeaderInput(self: *TrackArrange, wd: *dvui.WidgetData, rs: dvui.RectScale) void {
+        for (dvui.events()) |*e| {
+            if (!dvui.eventMatchSimple(e, wd)) continue;
+            switch (e.evt) {
+                .mouse => |me| {
+                    const mp = rs.pointFromPhysical(me.p);
+                    switch (me.action) {
+                        .press => if (me.button.pointer()) {
+                            e.handle(@src(), wd);
+                            self.header_drag = self.headerRowAt(mp.y) orelse continue;
+                            dvui.captureMouse(wd, e.num);
+                        },
+                        .release => if (me.button.pointer() and self.header_drag != null) {
+                            e.handle(@src(), wd);
+                            dvui.captureMouse(null, e.num);
+                            self.header_drag = null;
+                        },
+                        .motion => if (self.header_drag) |from| {
+                            e.handle(@src(), wd);
+                            const items = self.track_arrange_order.items;
+                            const content_y = mp.y + self.scroll_info.viewport.y;
+                            const to: usize = if (content_y <= 0)
+                                0
+                            else
+                                @min(items.len - 1, @as(usize, @intFromFloat(@floor(content_y / self.track_h()))));
+                            if (to == from) continue;
+
+                            // Shift the rows in between and drop the dragged track at `to`
+                            const moved = items[from];
+                            if (to < from) {
+                                std.mem.copyBackwards(data.TrackId, items[to + 1 .. from + 1], items[to..from]);
+                            } else {
+                                std.mem.copyForwards(data.TrackId, items[from..to], items[from + 1 .. to + 1]);
+                            }
+                            items[to] = moved;
+                            self.header_drag = to;
+                        },
+                        else => {},
+                    }
+                },
+                else => {},
+            }
+        }
+
+        if (self.header_drag != null) dvui.cursorSet(.arrow_n_s);
+    }
+
+    fn drawHeaders(self: *TrackArrange, rs: dvui.RectScale) void {
+        const prev_clip = dvui.clip(rs.r);
+        defer dvui.clipSet(prev_clip);
+
+        const scroll_y = self.scroll_info.viewport.y;
+        const font = dvui.themeGet().font_body;
+        const w = rs.r.w / rs.s;
+
+        for (self.track_arrange_order.items, 0..) |track, row| {
+            const y = @as(f32, @floatFromInt(row)) * self.track_h() - scroll_y;
+            const dragging = self.header_drag == row;
+            const bg: dvui.Color = if (dragging)
+                drawing.DAWColors.TRACK_HEADER_DRAG_COLOR
+            else if (row % 2 == 0)
+                drawing.DAWColors.TRACK_BG_EVEN_COLOR
+            else
+                drawing.DAWColors.TRACK_BG_ODD_COLOR;
+            drawing.fillRect(rs, 0, y, w, self.track_h(), bg);
+            drawing.fillRect(rs, 0, y + self.track_h() - 1, w, 1, drawing.DAWColors.WHITE_KEY_COLOR);
+
+            var buf: [32]u8 = undefined;
+            const label = std.fmt.bufPrint(&buf, "Track {}", .{track}) catch "Track";
+            const label_rs = dvui.RectScale{
+                .r = rs.rectToPhysical(.{ .x = 6, .y = y + 4, .w = w - 8, .h = font.size + 4 }),
+                .s = rs.s,
+            };
+            drawing.drawText(label_rs, label, font, drawing.DAWColors.TEXT_COLOR);
         }
     }
 
@@ -220,9 +312,9 @@ pub const TrackArrange = struct {
             _ = track;
             const y = @as(f32, @floatFromInt(row)) * self.track_h();
             const bg: dvui.Color = if (row % 2 == 0)
-                .{ .r = 36, .g = 36, .b = 42, .a = 255 }
+                drawing.DAWColors.TRACK_BG_EVEN_COLOR
             else
-                .{ .r = 50, .g = 50, .b = 58, .a = 255 };
+                drawing.DAWColors.TRACK_BG_ODD_COLOR;
             drawing.fillRect(rs, 0, y, W, self.track_h(), bg);
             drawing.fillRect(rs, 0, y, W, 1, drawing.DAWColors.WHITE_KEY_COLOR);
             drawing.fillRect(rs, 0, y + self.track_h(), W, 1, drawing.DAWColors.WHITE_KEY_COLOR);
@@ -231,7 +323,7 @@ pub const TrackArrange = struct {
         // Measure lines
         for (0..self.measures + 1) |measure| {
             const x = @as(f32, @floatFromInt(measure)) * self.measure_w();
-            drawing.fillRect(rs, x, 0, 1, H, drawing.DAWColors.WHITE_KEY_COLOR);
+            drawing.fillRect(rs, x, 0, 1, H, drawing.DAWColors.SEPARATOR_COLOR);
         }
 
         // Clips
@@ -247,13 +339,12 @@ pub const TrackArrange = struct {
         }
 
         // Playhead
-        drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos)) / (@as(f32, @floatFromInt(self.project.steps_per_beat)) * @as(f32, @floatFromInt(self.project.time_signature.beatsPerMeasure()))) * self.measure_w(), 0, 2, H, .{ .r = 255, .g = 90, .b = 90, .a = 255 });
+        drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos)) / @as(f32, @floatFromInt(self.project.time_signature.stepsPerMeasure(self.project.steps_per_quarter))) * self.measure_w(), 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
 
         _ = grid;
     }
 
     const CLIP_BORDER_WIDTH: f32 = 3;
-    const CLIP_BG_COLOR: dvui.Color = .{ .r = 15, .g = 15, .b = 15, .a = 160 };
 
     fn drawClip(self: *TrackArrange, rs: dvui.RectScale, track: *data.Track, clip: *data.MidiClipInstance, idx: usize, x: f32, y: f32, w: f32, h: f32) void {
         _ = track;
@@ -261,7 +352,7 @@ pub const TrackArrange = struct {
 
         // Background
         const content_rect: dvui.Rect = .{ .x = x, .y = y, .w = w, .h = h };
-        drawing.fillRectStruct(rs, content_rect, CLIP_BG_COLOR);
+        drawing.fillRectStruct(rs, content_rect, drawing.DAWColors.CLIP_BG_COLOR);
 
         var highest_pitch: u7 = 0;
         var lowest_pitch: u7 = 127;
@@ -283,10 +374,11 @@ pub const TrackArrange = struct {
                 highest_pitch = ov[0];
             }
         }
+        highest_pitch +|= 5;
 
         const pitch_range = highest_pitch - lowest_pitch;
 
-        const steps_per_measure: f32 = @floatFromInt(self.project.time_signature.beatsPerMeasure() * self.project.steps_per_beat);
+        const steps_per_measure: f32 = @floatFromInt(self.project.time_signature.stepsPerMeasure(self.project.steps_per_quarter));
 
         // Draw note preview
         for (clip.parent.notes.items, 0..) |note, i| {
