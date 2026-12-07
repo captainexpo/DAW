@@ -1,13 +1,96 @@
 const std = @import("std");
 const zaudio = @import("zaudio");
 const instrument = @import("instrument.zig");
-const Synth = instrument.Synth;
+const Instrument = instrument.Instrument;
 const Event = instrument.Event;
 const data = @import("data.zig");
 
-pub var synth: Synth = undefined;
+pub const TrackPlayback = struct {
+    items: []Event,
+    next: usize = 0,
+    // By value: the impl is heap-allocated, so this stays valid even if instrument_map rehashes
+    instrument: Instrument,
 
-const EventList = struct { items: []Event };
+    // Lives in the data.Track; read live so mixer changes apply mid-playback
+    mix: *const data.TrackMix,
+    // Gain applied at the end of the last buffer (audio thread only), for ramping
+    last_gain: f32,
+
+    pub fn init(project: *data.Project, track: *data.Track, allocator: std.mem.Allocator) !TrackPlayback {
+        var events: std.ArrayList(Event) = .empty;
+
+        const steps_per_measure = project.time_signature.stepsPerMeasure(project.steps_per_quarter);
+
+        for (track.clips.items) |clip| {
+            const clip_start = clip.start * steps_per_measure; // if start is in measures
+            const clip_steps = clip.duration * steps_per_measure;
+
+            for (clip.parent.notes.items) |note| {
+                if (note.start >= clip_steps) break; // sorted, so the rest are past the end too
+                const rel_end = @min(note.end(), clip_steps);
+
+                try events.append(allocator, .{
+                    .sample = stepToSample(clip_start + note.start, project.tempo, project.steps_per_quarter, project.SR),
+                    .kind = .on,
+                    .pitch = note.pitch,
+                    .velocity = note.velocity,
+                });
+                try events.append(allocator, .{
+                    .sample = stepToSample(clip_start + rel_end, project.tempo, project.steps_per_quarter, project.SR),
+                    .kind = .off,
+                    .pitch = note.pitch,
+                    .velocity = note.velocity,
+                });
+            }
+        }
+
+        std.debug.print("Events: {}\n", .{events.items.len});
+
+        std.mem.sort(Event, events.items, {}, eventLessThan);
+        return .{
+            .instrument = project.instrument_map.get(track.instrument_id).?,
+            .items = try events.toOwnedSlice(allocator),
+            .mix = &track.mix,
+            .last_gain = track.mix.gain.load(.monotonic),
+        };
+    }
+
+    pub fn deinit(list: *TrackPlayback, alloc: std.mem.Allocator) void {
+        alloc.free(list.items);
+        alloc.destroy(list);
+    }
+};
+
+pub const Snapshot = struct {
+    arena: std.heap.ArenaAllocator, // owns `tracks` and every `events` slice
+    tracks: []TrackPlayback,
+    // tempo: f64,
+    // steps_per_beat: u32,
+
+    pub fn init(allocator: std.mem.Allocator, project: *data.Project) !*Snapshot {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        var alloc = arena.allocator();
+        const tracks = try alloc.alloc(TrackPlayback, project.track_map.count());
+
+        var iter = project.track_map.valueIterator();
+        var i: usize = 0;
+        while (iter.next()) |val| : (i += 1) {
+            tracks[i] = try TrackPlayback.init(project, val.*, alloc);
+        }
+        const snap = try alloc.create(Snapshot);
+        snap.* = .{
+            .arena = arena,
+            .tracks = tracks,
+            // .tempo = tempo,
+            // .steps_per_beat = steps_per_beat,
+        };
+        return snap;
+    }
+
+    pub fn deinit(self: *Snapshot) void {
+        self.arena.deinit();
+    }
+};
 
 pub const AudioStatus = struct {
     pub const no_seek = std.math.maxInt(u64);
@@ -18,21 +101,29 @@ pub const AudioStatus = struct {
     seek_request: std.atomic.Value(u64) = .init(no_seek),
 };
 
+const MAX_FRAMES = 4096;
+const MAX_CHANNELS = 8;
+
 pub const Engine = struct {
     // Handoff slots (touched by several threads)
-    pending: std.atomic.Value(?*EventList) = .init(null), // UI → audio
-    retired: std.atomic.Value(?*EventList) = .init(null), // audio → cleanup
+    pending: std.atomic.Value(?*Snapshot) = .init(null), // UI → audio
+    retired: std.atomic.Value(?*Snapshot) = .init(null), // audio → cleanup
+    status: AudioStatus = .{},
+
+    sample_rate: u32 = 0,
+    channels: u32 = 0,
 
     // Only the audio thread touches these
-    current: ?*EventList = null,
+    current: ?*Snapshot = null,
     n0: u64 = 0,
-    next: usize = 0,
 
-    status: AudioStatus = .{},
+    scratch: [MAX_FRAMES * MAX_CHANNELS]f32 = undefined,
 };
 
 fn eventLessThan(_: void, a: Event, b: Event) bool {
-    return a.sample < b.sample;
+    if (a.sample != b.sample) return a.sample < b.sample;
+    // Same sample: note-offs first, so a note ending where the next same-pitch note starts doesn't cut it
+    return @intFromEnum(a.kind) < @intFromEnum(b.kind);
 }
 
 fn stepToSample(step: u64, bpm: f64, steps_per_quarter: u32, sample_rate: u32) u64 {
@@ -40,47 +131,6 @@ fn stepToSample(step: u64, bpm: f64, steps_per_quarter: u32, sample_rate: u32) u
     const fs: f64 = @floatFromInt(sample_rate);
     const spb: f64 = @floatFromInt(steps_per_quarter);
     return @intFromFloat(@round(60.0 * fs * k / (bpm * spb)));
-}
-
-pub fn buildEventList(project: *data.Project, track: *data.Track, allocator: std.mem.Allocator) !*EventList {
-    var events: std.ArrayList(Event) = .empty;
-
-    const steps_per_measure = project.time_signature.stepsPerMeasure(project.steps_per_quarter);
-
-    for (track.clips.items) |clip| {
-        const clip_start = clip.start * steps_per_measure; // if start is in measures
-        const clip_steps = clip.duration * steps_per_measure;
-
-        for (clip.parent.notes.items) |note| {
-            if (note.start >= clip_steps) break; // sorted, so the rest are past the end too
-            const rel_end = @min(note.end(), clip_steps);
-
-            try events.append(allocator, .{
-                .sample = stepToSample(clip_start + note.start, project.tempo, project.steps_per_quarter, project.SR),
-                .kind = .on,
-                .pitch = note.pitch,
-                .velocity = note.velocity,
-            });
-            try events.append(allocator, .{
-                .sample = stepToSample(clip_start + rel_end, project.tempo, project.steps_per_quarter, project.SR),
-                .kind = .off,
-                .pitch = note.pitch,
-                .velocity = note.velocity,
-            });
-        }
-    }
-
-    std.debug.print("Events: {}\n", .{events.items.len});
-
-    std.mem.sort(Event, events.items, {}, eventLessThan);
-    const l: *EventList = try allocator.create(EventList);
-    l.items = try events.toOwnedSlice(allocator);
-    return l;
-}
-
-pub fn freeEventList(list: *EventList, alloc: std.mem.Allocator) void {
-    alloc.free(list.items);
-    alloc.destroy(list);
 }
 
 fn firstEventAtOrAfter(events: []const Event, n: u64) usize {
@@ -103,7 +153,7 @@ pub fn audioCallback(
     const engine: *Engine = @ptrCast(@alignCast(device.getUserData().?));
     const channels = device.getPlaybackChannels();
     const out: [*]f32 = @ptrCast(@alignCast(output.?));
-    const buf = out[0 .. frame_count * channels];
+    // const buf = out[0 .. frame_count * channels];
 
     // 1. Adopt a new event list, restarting from the top
     if (engine.retired.load(.acquire) == null) {
@@ -111,44 +161,81 @@ pub fn audioCallback(
             if (engine.current) |old| engine.retired.store(old, .release);
             engine.current = new;
             engine.n0 = 0;
-            engine.next = 0;
-            synth.allNotesOff();
+            if (engine.current) |list| {
+                for (list.tracks) |*t| t.instrument.allNotesOff();
+            }
         }
     }
 
     const target = engine.status.seek_request.swap(AudioStatus.no_seek, .monotonic);
     if (target != AudioStatus.no_seek) {
         engine.n0 = target;
-        if (engine.current) |list| engine.next = firstEventAtOrAfter(list.items, target);
-        synth.allNotesOff();
+        if (engine.current) |list| {
+            for (list.tracks) |*t| {
+                t.next = firstEventAtOrAfter(t.items, target);
+            }
+        }
+        if (engine.current) |list| {
+            for (list.tracks) |*t| t.instrument.allNotesOff();
+        }
         engine.status.playhead_sample.store(target, .monotonic);
     }
 
     // 2. Not playing: just let held notes ring out / stay silent
-    const list = engine.current orelse return synth.render(buf, channels);
-    if (!engine.status.playing.load(.acquire)) return synth.render(buf, channels);
+    const list = engine.current orelse return; //synth.render(buf, channels);
+    if (!engine.status.playing.load(.acquire)) return; //synth.render(buf, channels);
+
+    const any_solo = for (list.tracks) |t| {
+        if (t.mix.solo.load(.monotonic)) break true;
+    } else false;
 
     // 3. Fire every event inside [n0, n0 + N), rendering up to each one
     const n0 = engine.n0;
     const N: u64 = frame_count;
-    var pos: usize = 0; // in frames
 
-    while (engine.next < list.items.len and list.items[engine.next].sample < n0 + N) : (engine.next += 1) {
-        const ev = list.items[engine.next];
-        const off: usize = if (ev.sample > n0) @intCast(ev.sample - n0) else 0;
+    for (list.tracks) |*t| {
+        const scratch = engine.scratch[0 .. frame_count * channels];
+        @memset(scratch, 0);
+        renderTrack(t, scratch, n0, frame_count, channels); // your scheduler loop, using t.next and t.instrument
 
-        synth.render(buf[pos * channels .. off * channels], channels);
-        pos = off;
+        const audible = if (any_solo) t.mix.solo.load(.monotonic) else !t.mix.mute.load(.monotonic);
+        const target_gain: f32 = if (audible) t.mix.gain.load(.monotonic) else 0;
 
-        switch (ev.kind) {
-            .on => synth.noteOn(ev.pitch, ev.velocity),
-            .off => synth.noteOff(ev.pitch),
+        // Ramp from last buffer's gain to avoid clicks when the fader/mute changes
+        const start_gain = t.last_gain;
+        t.last_gain = target_gain;
+        if (start_gain == 0 and target_gain == 0) continue;
+
+        // scratch/out are this callback's buffer (interleaved), not song position
+        const step = (target_gain - start_gain) / @as(f32, @floatFromInt(frame_count));
+        for (0..frame_count) |f| {
+            const g = start_gain + step * @as(f32, @floatFromInt(f + 1));
+            for (0..channels) |c| {
+                const i = f * channels + c;
+                out[i] += scratch[i] * g;
+            }
         }
     }
-    synth.render(buf[pos * channels ..], channels);
 
     // 4. Advance the transport
     engine.n0 += N;
 
     engine.status.playhead_sample.store(engine.n0, .monotonic);
+}
+
+fn renderTrack(track: *TrackPlayback, buf: []f32, n0: usize, N: usize, channels: u32) void {
+    var pos: usize = 0; // in frames
+    while (track.next < track.items.len and track.items[track.next].sample < n0 + N) : (track.next += 1) {
+        const ev = track.items[track.next];
+        const off: usize = if (ev.sample > n0) @intCast(ev.sample - n0) else 0;
+
+        track.instrument.render(buf[pos * channels .. off * channels], channels);
+        pos = off;
+
+        switch (ev.kind) {
+            .on => track.instrument.noteOn(ev.pitch, ev.velocity),
+            .off => track.instrument.noteOff(ev.pitch),
+        }
+    }
+    track.instrument.render(buf[pos * channels ..], channels);
 }

@@ -26,8 +26,8 @@ pub const TrackArrange = struct {
 
     selected_clip: ?*data.MidiClip = null,
 
-    // Row (index into track_arrange_order) of the track header being dragged
-    header_drag: ?usize = null,
+    // Scroll state of the header column; its vertical position follows scroll_info
+    header_scroll_info: dvui.ScrollInfo = .{ .horizontal = .none, .vertical = .auto },
 
     pub fn init(project: *data.Project, allocator: std.mem.Allocator) TrackArrange {
         var order = std.ArrayList(data.TrackId).empty;
@@ -61,18 +61,7 @@ pub const TrackArrange = struct {
         var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .vertical });
         defer row.deinit();
 
-        var keys_rs: dvui.RectScale = undefined;
-        {
-            var left = dvui.box(@src(), .{}, .{
-                .expand = .vertical,
-                .background = true,
-                .border = .all(1),
-                .min_size_content = .{ .w = 100 },
-            });
-            defer left.deinit();
-            keys_rs = left.data().contentRectScale();
-            self.handleHeaderInput(left.data(), keys_rs);
-        }
+        self.trackHeaders();
 
         {
             var scroll = dvui.scrollArea(@src(), .{ .scroll_info = &self.scroll_info }, .{ .expand = .both });
@@ -89,105 +78,145 @@ pub const TrackArrange = struct {
             self.handleInput(grid.data(), rs);
             self.draw(grid, rs);
         }
-
-        self.drawHeaders(keys_rs);
     }
 
-    // Header row under a y coordinate local to the header panel (accounts for vertical scroll)
-    fn headerRowAt(self: *TrackArrange, y: f32) ?usize {
-        const content_y = y + self.scroll_info.viewport.y;
-        if (content_y < 0) return null;
-        const row: usize = @intFromFloat(@floor(content_y / self.track_h()));
-        if (row >= self.track_arrange_order.items.len) return null;
-        return row;
-    }
+    fn trackHeaders(self: *TrackArrange) void {
+        var scroll = dvui.scrollArea(@src(), .{
+            .scroll_info = &self.header_scroll_info,
+            .vertical_bar = .hide,
+            .horizontal_bar = .hide,
+            .frame_viewport = .{ .y = self.scroll_info.viewport.y },
+        }, .{ .expand = .vertical, .min_size_content = .{ .w = 150 } });
+        defer scroll.deinit();
 
-    fn handleHeaderInput(self: *TrackArrange, wd: *dvui.WidgetData, rs: dvui.RectScale) void {
-        for (dvui.events()) |*e| {
-            if (!dvui.eventMatchSimple(e, wd)) continue;
-            switch (e.evt) {
-                .mouse => |me| {
-                    const mp = rs.pointFromPhysical(me.p);
-                    switch (me.action) {
-                        .press => if (me.button.pointer()) {
-                            e.handle(@src(), wd);
-                            self.header_drag = self.headerRowAt(mp.y) orelse continue;
-                            dvui.captureMouse(wd, e.num);
-                        },
-                        .release => if (me.button.pointer() and self.header_drag != null) {
-                            e.handle(@src(), wd);
-                            dvui.captureMouse(null, e.num);
-                            self.header_drag = null;
-                        },
-                        .motion => if (self.header_drag) |from| {
-                            e.handle(@src(), wd);
-                            const items = self.track_arrange_order.items;
-                            const content_y = mp.y + self.scroll_info.viewport.y;
-                            const to: usize = if (content_y <= 0)
-                                0
-                            else
-                                @min(items.len - 1, @as(usize, @intFromFloat(@floor(content_y / self.track_h()))));
-                            if (to == from) continue;
+        var removed_idx: ?usize = null;
+        var insert_before_idx: ?usize = null;
 
-                            // Shift the rows in between and drop the dragged track at `to`
-                            const moved = items[from];
-                            if (to < from) {
-                                std.mem.copyBackwards(data.TrackId, items[to + 1 .. from + 1], items[to..from]);
-                            } else {
-                                std.mem.copyForwards(data.TrackId, items[from..to], items[from + 1 .. to + 1]);
-                            }
-                            items[to] = moved;
-                            self.header_drag = to;
-                        },
-                        else => {},
+        {
+            var reorder = dvui.reorder(@src(), .{}, .{ .expand = .both });
+            defer reorder.deinit();
+
+            var vbox = dvui.box(@src(), .{}, .{ .expand = .both });
+            defer vbox.deinit();
+
+            const h = self.track_h();
+            for (self.track_arrange_order.items, 0..) |track, i| {
+                var r = reorder.reorderable(@src(), .{}, .{
+                    .id_extra = i,
+                    .expand = .horizontal,
+                    .min_size_content = .{ .h = h },
+                    .max_size_content = .{ .w = std.math.floatMax(f32), .h = h },
+                    .margin = .{},
+                    .padding = .{},
+                    .border = .{},
+                });
+                defer r.deinit();
+
+                if (r.removed()) {
+                    removed_idx = i;
+                } else if (r.insertBefore()) {
+                    insert_before_idx = i;
+                }
+
+                const bg = if (i % 2 == 0) drawing.DAWColors.TRACK_BG_EVEN_COLOR else drawing.DAWColors.TRACK_BG_ODD_COLOR;
+                var vbox_h = dvui.box(@src(), .{}, .{
+                    .expand = .both,
+                    .background = true,
+                    .color_fill = .{ .color = bg },
+                    .border = .{ .h = 1 },
+                    .color_border = .{ .color = drawing.DAWColors.WHITE_KEY_COLOR },
+                    .margin = .{},
+                    .padding = .all(4),
+                });
+                defer vbox_h.deinit();
+
+                const trackobj = self.project.track_map.get(track) orelse continue;
+
+                // Name + drag handle
+                {
+                    var top = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+                    defer top.deinit();
+                    dvui.label(@src(), "Track {}", .{track}, .{ .color_text = .{ .color = drawing.DAWColors.TEXT_COLOR }, .padding = .{}, .gravity_y = 0.5 });
+                    _ = dvui.ReorderWidget.draggable(@src(), .{ .reorderable = r }, .{
+                        .gravity_x = 1.0,
+                        .gravity_y = 0.5,
+                        .min_size_content = .all(14),
+                    });
+                }
+
+                // Mute / solo
+                {
+                    var btns = dvui.box(@src(), .{ .dir = .horizontal }, .{ .margin = .{ .y = 4 } });
+                    defer btns.deinit();
+                    mixToggle(@src(), "M", &trackobj.mix.mute, drawing.DAWColors.MUTE_ACTIVE_COLOR);
+                    mixToggle(@src(), "S", &trackobj.mix.solo, drawing.DAWColors.SOLO_ACTIVE_COLOR);
+                }
+
+                // Volume fader + readout
+                {
+                    var vol = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .margin = .{ .y = 4 } });
+                    defer vol.deinit();
+
+                    var fraction = trackobj.volume;
+                    if (dvui.slider(@src(), .{ .fraction = &fraction }, .{ .expand = .horizontal, .gravity_y = 0.5, .margin = .{}, .min_size_content = .{ .w = 50, .h = 10 } })) {
+                        trackobj.setVolume(fraction);
                     }
-                },
-                else => {},
+
+                    var buf: [16]u8 = undefined;
+                    const db_text = if (fraction <= 0)
+                        "-inf"
+                    else
+                        std.fmt.bufPrint(&buf, "{d:.1}", .{data.Track.volumeDb(fraction)}) catch "?";
+                    dvui.label(@src(), "{s}", .{db_text}, .{
+                        .gravity_y = 0.5,
+                        .padding = .{ .x = 4 },
+                        .min_size_content = .{ .w = 32 },
+                        .font = dvui.Font.theme(.body).larger(-2),
+                        .color_text = .{ .color = drawing.DAWColors.MUTED_TEXT_COLOR },
+                    });
+                }
+
+                if (i == self.track_arrange_order.items.len - 1) {
+                    // Add + button to final track
+
+                    if (dvui.buttonIcon(@src(), "Add Track", dvui.entypo.plus, .{}, .{}, .{ .gravity_x = 0, .gravity_y = 1 })) {
+                        const t = self.project.addTrackLike(self.allocator, trackobj.instrument_id) catch continue;
+                        self.track_arrange_order.append(self.allocator, t) catch continue;
+                    }
+                }
+
             }
+
+            if (reorder.finalSlot()) insert_before_idx = self.track_arrange_order.items.len;
         }
 
-        if (self.header_drag != null) dvui.cursorSet(.arrow_n_s);
+        if (removed_idx) |ri| {
+            if (insert_before_idx) |ibi| {
+                dvui.ReorderWidget.reorderSlice(data.TrackId, self.track_arrange_order.items, ri, ibi);
+            }
+        }
     }
 
-    fn drawHeaders(self: *TrackArrange, rs: dvui.RectScale) void {
-        const prev_clip = dvui.clip(rs.r);
-        defer dvui.clipSet(prev_clip);
-
-        const scroll_y = self.scroll_info.viewport.y;
-        const font = dvui.themeGet().font_body;
-        const w = rs.r.w / rs.s;
-
-        for (self.track_arrange_order.items, 0..) |track, row| {
-            const y = @as(f32, @floatFromInt(row)) * self.track_h() - scroll_y;
-            const dragging = self.header_drag == row;
-            const bg: dvui.Color = if (dragging)
-                drawing.DAWColors.TRACK_HEADER_DRAG_COLOR
-            else if (row % 2 == 0)
-                drawing.DAWColors.TRACK_BG_EVEN_COLOR
-            else
-                drawing.DAWColors.TRACK_BG_ODD_COLOR;
-            drawing.fillRect(rs, 0, y, w, self.track_h(), bg);
-            drawing.fillRect(rs, 0, y + self.track_h() - 1, w, 1, drawing.DAWColors.WHITE_KEY_COLOR);
-
-            var buf: [32]u8 = undefined;
-            const label = std.fmt.bufPrint(&buf, "Track {}", .{track}) catch "Track";
-            const label_rs = dvui.RectScale{
-                .r = rs.rectToPhysical(.{ .x = 6, .y = y + 4, .w = w - 8, .h = font.size + 4 }),
-                .s = rs.s,
-            };
-            drawing.drawText(label_rs, label, font, drawing.DAWColors.TEXT_COLOR);
+    /// Small toggle button for mute/solo; filled with `on_color` while active.
+    fn mixToggle(src: std.builtin.SourceLocation, text: []const u8, flag: *std.atomic.Value(bool), on_color: dvui.Color) void {
+        const on = flag.load(.monotonic);
+        var opts: dvui.Options = .{
+            .min_size_content = .{ .w = 14, .h = 14 },
+            .padding = .{ .x = 4, .y = 2, .w = 4, .h = 2 },
+            .margin = .{ .w = 4 },
+        };
+        if (on) {
+            opts.color_fill = .{ .color = on_color };
+            opts.color_text = .{ .color = .black };
+        }
+        if (dvui.button(src, text, .{ .draw_focus = false }, opts)) {
+            flag.store(!on, .monotonic);
         }
     }
 
     pub fn setSelected(self: *TrackArrange, clip: *data.MidiClip) void {
         self.selected_clip = clip;
     }
-
-    //   fn itemAt(ctx, row: u32, col: u32) ?Handle
-    //   fn getSpan(ctx, h: Handle) Span
-    //   fn setSpan(ctx, h: Handle, span: Span) Handle  // returns h's new handle (e.g. if it moved rows/lists)
-    //   fn createAt(ctx, row: u32, col: u32, len: u32) ?Handle
-    //   fn remove(ctx, h: Handle) void
 
     fn clipAt(self: *TrackArrange, track: data.TrackId, measure: u32) ?ClipHandle {
         const trackobj = self.project.track_map.get(track) orelse return null;
@@ -390,7 +419,10 @@ pub const TrackArrange = struct {
             const noteh = content_rect.h / pitch_range;
             const notey = y + (1 - @as(f32, @floatFromInt(note.pitch - lowest_pitch)) / pitch_range) * content_rect.h - noteh;
 
-            drawing.fillRect(rs, x + local_x, notey, notew, noteh, drawing.DAWColors.NOTE_COLOR);
+            drawing.fillRect(rs, x + local_x, notey, notew, noteh, clip.parent.style.color);
         }
+
+        drawing.fillRect(rs, x, y, 4, h, clip.parent.style.color);
+        drawing.fillRect(rs, x+w-2, y, 4, h, clip.parent.style.color);
     }
 };

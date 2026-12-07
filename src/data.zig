@@ -1,6 +1,7 @@
 const std = @import("std");
-const instrument = @import("instrument.zig");
+const Instrument = @import("instrument.zig").Instrument;
 const audio = @import("audio.zig");
+const ClipStyle = @import("drawing.zig").ClipStyle;
 
 // Project: tempo, sample rate, list of tracks
 // Track: list of clips, effect chain, gain, pan, mute/solo, output routing
@@ -37,6 +38,7 @@ pub const TimeSignature = struct {
 
 pub const ClipId = u32;
 pub const TrackId = u32;
+pub const InstrumentId = u32;
 
 pub const NoteEdit = struct { clip: ClipId, note: Note };
 pub const ClipEdit = struct { track: TrackId, clip: ClipId, start: u32, duration: u32 };
@@ -85,6 +87,8 @@ pub const Project = struct {
     tempo: f64 = 100,
     clip_map: std.AutoHashMap(ClipId, *MidiClip) = undefined,
     track_map: std.AutoHashMap(TrackId, *Track) = undefined,
+    instrument_map: std.AutoHashMap(InstrumentId, Instrument) = undefined,
+
     history: Stack(UIEvent) = undefined,
 
     audio_engine: *audio.Engine = undefined,
@@ -97,6 +101,7 @@ pub const Project = struct {
 
     largest_clipid: ClipId = 0,
     largest_trackid: TrackId = 0,
+    largest_instrumentid: InstrumentId = 0,
 
     SR: u32 = 48000,
 
@@ -104,6 +109,7 @@ pub const Project = struct {
         return Project{
             .track_map = .init(allocator),
             .clip_map = .init(allocator),
+            .instrument_map = .init(allocator),
             .history = .init(allocator),
         };
     }
@@ -116,9 +122,11 @@ pub const Project = struct {
         return self.largest_clipid;
     }
 
-
-
     pub fn removeClip(self: *Project, alloc: std.mem.Allocator, clip: ClipId) !void {
+        var trackiter = self.track_map.valueIterator();
+        while (trackiter.next()) |track| {
+            _ = track.*.removeAllInstances(clip);
+        }
         _ = self.clip_map.remove(clip);
         _ = alloc;
     }
@@ -130,6 +138,27 @@ pub const Project = struct {
         track.id = self.largest_trackid;
         return self.largest_trackid;
     }
+
+    pub fn addInstrument(self: *Project, alloc: std.mem.Allocator, instrument: Instrument) !InstrumentId {
+        _ = alloc;
+        self.largest_instrumentid += 1;
+        try self.instrument_map.put(self.largest_instrumentid, instrument);
+        return self.largest_instrumentid;
+    }
+
+    /// Adds a track with its own new instance of the same kind of instrument as `template`.
+    /// Tracks must not share an instrument: each track renders it separately.
+    pub fn addTrackLike(self: *Project, alloc: std.mem.Allocator, template: InstrumentId) !TrackId {
+        const inst = try self.instrument_map.get(template).?.clone(alloc);
+        const inst_id = self.addInstrument(alloc, inst) catch |err| {
+            inst.deinit(alloc);
+            return err;
+        };
+        const track = try Track.init(alloc, inst_id);
+        errdefer track.deinit(alloc);
+        return self.addTrack(alloc, track);
+    }
+
 
     pub fn removeTrack(self: *Project, alloc: std.mem.Allocator, track: TrackId) !void {
         _ = alloc;
@@ -151,6 +180,14 @@ pub const Project = struct {
                 next.value_ptr.*.deinit(allocator);
             }
             self.clip_map.deinit();
+        }
+
+        {
+            var iter = self.instrument_map.iterator();
+            while (iter.next()) |next| {
+                next.value_ptr.*.deinit(allocator);
+            }
+            self.instrument_map.deinit();
         }
     }
 
@@ -201,6 +238,13 @@ pub const Project = struct {
             },
         }
     }
+
+    pub fn stopPlaying(self: *Project) void {
+        var iter = self.instrument_map.valueIterator();
+        while (iter.next()) |next| {
+            next.*.reset();
+        }
+    }
 };
 
 pub const ClipHandle = struct {
@@ -208,24 +252,49 @@ pub const ClipHandle = struct {
     clip: u32,
 };
 
+/// Mixer state shared with the audio thread (UI writes, audio reads).
+pub const TrackMix = struct {
+    gain: std.atomic.Value(f32) = .init(1.0), // linear
+    mute: std.atomic.Value(bool) = .init(false),
+    solo: std.atomic.Value(bool) = .init(false),
+};
+
 pub const Track = struct {
     clips: std.ArrayList(MidiClipInstance),
 
-    gain_db: f32 = 0.0,
     pan: f32 = 0.0, // -1 = L, 1 = R
 
-    mute: bool = false,
-    solo: bool = false,
+    /// Volume fader position 0..1 (UI side); mix.gain is derived from it
+    volume: f32 = volumeFromDb(0),
+    mix: TrackMix = .{},
 
-    instrument: *instrument.Synth = undefined,
+    instrument_id: InstrumentId = 0,
 
     id: TrackId = 0,
 
-    pub fn init(alloc: std.mem.Allocator, synth: *instrument.Synth) !*Track {
+    pub const MIN_DB: f32 = -60;
+    pub const MAX_DB: f32 = 6;
+
+    /// Fader position -> dB. 0 is treated as -inf (silent).
+    pub fn volumeDb(fraction: f32) f32 {
+        return MIN_DB + fraction * (MAX_DB - MIN_DB);
+    }
+
+    pub fn volumeFromDb(db: f32) f32 {
+        return (db - MIN_DB) / (MAX_DB - MIN_DB);
+    }
+
+    pub fn setVolume(self: *Track, fraction: f32) void {
+        self.volume = std.math.clamp(fraction, 0, 1);
+        const gain: f32 = if (self.volume <= 0) 0 else std.math.pow(f32, 10, volumeDb(self.volume) / 20);
+        self.mix.gain.store(gain, .monotonic);
+    }
+
+    pub fn init(alloc: std.mem.Allocator, instrument_id: InstrumentId) !*Track {
         const track = try alloc.create(Track);
         track.* = .{
             .clips = .empty,
-            .instrument = synth,
+            .instrument_id = instrument_id,
         };
         return track;
     }
@@ -259,6 +328,16 @@ pub const Track = struct {
         return true;
     }
 
+    pub fn removeAllInstances(self: *Track, clip_id: ClipId) bool {
+        for (self.clips.items, 0..) |c, i| {
+            if (c.parent.id == clip_id){
+                _ = self.clips.orderedRemove(i);
+                break;
+            }
+        }
+        return true;
+    }
+
     pub fn deinit(self: *Track, alloc: std.mem.Allocator) void {
         self.clips.deinit(alloc);
         alloc.destroy(self);
@@ -289,13 +368,16 @@ pub const MidiClip = struct {
 
     name: []u8,
 
+    style: ClipStyle = undefined,
+
     id: ClipId = 0,
 
-    pub fn init(alloc: std.mem.Allocator) !*MidiClip {
+    pub fn init(alloc: std.mem.Allocator, style: ClipStyle) !*MidiClip {
         const clip = try alloc.create(MidiClip);
         clip.* = .{
             .notes = .empty,
             .name = try std.fmt.allocPrint(alloc, "{s}", .{"Unnamed Clip"}),
+            .style = style,
         };
         return clip;
     }
@@ -323,6 +405,7 @@ pub const MidiClip = struct {
 
     pub fn deinit(self: *MidiClip, allocator: std.mem.Allocator) void {
         self.notes.deinit(allocator);
+        allocator.free(self.name);
         allocator.destroy(self);
     }
 };

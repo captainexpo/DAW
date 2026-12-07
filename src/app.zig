@@ -1,16 +1,24 @@
 const std = @import("std");
 const dvui = @import("dvui");
 const zaudio = @import("zaudio");
+const instrument = @import("instrument.zig");
+const data = @import("data.zig");
+const audio = @import("audio.zig");
+const drawing = @import("drawing.zig");
+
 const PianoRoll = @import("components/pianoroll.zig").PianoRoll;
 const TrackArrange = @import("components/tracks.zig").TrackArrange;
-const Synth = @import("instrument.zig").Synth;
-const data = @import("data.zig");
+
+const SineSynth = @import("instruments/sine.zig").Synth;
+const TriSynth = @import("instruments/triangle.zig").Synth;
+const Instrument = instrument.Instrument;
+
 const Project = data.Project;
+
 const Tab = enum { piano_roll, track };
-const audio = @import("audio.zig");
 
 var gpa: std.heap.SafeAllocator = undefined;
-var gpa_alloc = gpa.allocator();
+var gpa_alloc: std.mem.Allocator = undefined;
 var io: std.Io = undefined;
 
 var SPLIT_COLLAPSE_WIDTH: f32 = 400;
@@ -83,12 +91,12 @@ pub fn renderProjectSettings() !dvui.App.Result {
 
     // Time signature entry
     {
-        var vbox = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .horizontal});
+        var vbox = dvui.box(@src(), .{ .dir = .vertical }, .{ .expand = .horizontal });
         defer vbox.deinit();
 
-        dvui.label(@src(), "Key Signature", .{}, .{ .gravity_x = 0.5, .font = dvui.Font.theme(.heading)});
+        dvui.label(@src(), "Time Signature", .{}, .{ .gravity_x = 0.5, .font = dvui.Font.theme(.heading) });
         // Numerator
-        var numbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal});
+        var numbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
         var dd: dvui.DropdownWidget = undefined;
 
         dvui.label(@src(), "Beats per Measure", .{}, .{ .gravity_y = 0.5 });
@@ -114,6 +122,7 @@ pub fn renderProjectSettings() !dvui.App.Result {
         dd = undefined;
         dd.init(
             @src(),
+            // Note duration always going to be a power of two, so this is fine I think
             .{ .selected_index = @ctz(project.time_signature.note), .label = numberStrings[project.time_signature.note - 1] },
             .{ .min_size_content = .{ .w = 100 }, .gravity_x = 1 },
         );
@@ -139,13 +148,106 @@ pub fn renderProjectSettings() !dvui.App.Result {
         const TempoType = @TypeOf(project.tempo);
         var value: TempoType = undefined;
         var cur_tempo_str: [10]u8 = undefined;
-        const result = dvui.textEntryNumber(@src(), TempoType, .{ .value = &value, .min = 0, .max = 500, .show_min_max = true, .text = try std.fmt.bufPrint(cur_tempo_str[0..], "{}", .{project.tempo}) }, .{});
+        const result = dvui.textEntryNumber(@src(), TempoType, .{ .value = &value, .min = 1, .max = 500, .show_min_max = true, .text = try std.fmt.bufPrint(cur_tempo_str[0..], "{}", .{project.tempo}) }, .{});
         if (result.changed and result.value == .Valid) {
             project.tempo = result.value.Valid;
         }
     }
 
     return .ok;
+}
+
+fn selectClip(clip: *data.MidiClip) void {
+    track_arranger.setSelected(clip);
+    piano_roll.midi_track = clip;
+    piano_roll.recalculateBeats();
+}
+
+fn renderClipPanel() !void {
+    var panel = dvui.box(@src(), .{}, .{
+        .expand = .vertical,
+        .min_size_content = .{ .w = 200 },
+        .background = true,
+        .border = .all(1),
+        .padding = .all(6),
+    });
+    defer panel.deinit();
+
+    // Header: title + add button
+    {
+        var header = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .margin = .{ .h = 6 } });
+        defer header.deinit();
+
+        dvui.label(@src(), "Clips", .{}, .{ .font = dvui.Font.theme(.heading), .gravity_y = 0.5, .padding = .{} });
+        if (dvui.buttonIcon(@src(), "Remove Clip", dvui.entypo.minus, .{}, .{}, .{ .gravity_x = 1, .gravity_y = 0.5 })) {
+            if (project.clip_map.count() > 0){
+                const id = track_arranger.selected_clip.?.id;
+                try project.removeClip(gpa_alloc, id);
+                if(project.clip_map.count() > 0) {
+                    var iter = project.clip_map.valueIterator();
+                    selectClip(iter.next().?.*);
+                }
+            }
+        }
+        if (dvui.buttonIcon(@src(), "Add Clip", dvui.entypo.plus, .{}, .{}, .{ .gravity_x = 1, .gravity_y = 0.5 })) {
+            const clip = try data.MidiClip.init(gpa_alloc, .{ .color = drawing.randomColor(io) });
+            const id = try project.addClip(gpa_alloc, clip);
+            gpa_alloc.free(clip.name);
+            clip.name = try std.fmt.allocPrint(gpa_alloc, "Clip {}", .{id});
+            selectClip(clip);
+        }
+    }
+
+    var scroll = dvui.scrollArea(@src(), .{}, .{ .expand = .both, .background = false, .border = .{} });
+    defer scroll.deinit();
+
+    // Iterate by id so the list order is stable (hash map order isn't)
+    var id: data.ClipId = 1;
+    while (id <= project.largest_clipid) : (id += 1) {
+        const clip = project.clip_map.get(id) orelse continue;
+        const selected = track_arranger.selected_clip == clip;
+
+        var bw: dvui.ButtonWidget = undefined;
+        bw.init(@src(), .{ .draw_focus = false }, .{
+            .id_extra = id,
+            .expand = .horizontal,
+            .margin = .{ .h = 2 },
+            .padding = .all(6),
+            .corners =  .all(0),
+            .style = if (selected) .highlight else .control,
+        });
+        bw.processEvents();
+        bw.drawBackground();
+        if (bw.clicked()) selectClip(clip);
+
+        {
+            var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+            defer row.deinit();
+
+            // Color swatch, matches the note color drawn inside clips
+            _ = dvui.box(@src(), .{}, .{
+                .min_size_content = .{ .w = 4, .h = 18 },
+                .background = true,
+                .color_fill = .{ .color = clip.style.color },
+                // .corners = .all(2),
+                .gravity_y = 0.5,
+                .margin = .{ .w = 8 },
+            }).deinit();
+
+            dvui.label(@src(), "{s}", .{clip.name}, .{ .gravity_y = 0.5, .padding = .{} });
+
+            const n = clip.notes.items.len;
+            dvui.label(@src(), "{} note{s}", .{ n, if (n == 1) "" else "s" }, .{
+                .gravity_x = 1,
+                .gravity_y = 0.5,
+                .padding = .{},
+                .font = dvui.Font.theme(.body).larger(-2),
+                .color_text = .{ .color = drawing.DAWColors.MUTED_TEXT_COLOR },
+            });
+        }
+
+        bw.deinit();
+    }
 }
 
 pub fn UITask() !dvui.App.Result {
@@ -165,11 +267,11 @@ pub fn UITask() !dvui.App.Result {
             if (playing) {
                 _ = project.audio_engine.status.playing.store(false, .monotonic);
                 _ = project.audio_engine.status.seek_request.store(0, .monotonic);
+                project.stopPlaying();
             } else {
-                const list = try audio.buildEventList(&project, project.track_map.get(1).?, gpa_alloc);
-                std.debug.print("Built and swapped event list: {any}\n", .{list.items});
-                if (engine.pending.swap(list, .acq_rel)) |stale| {
-                    audio.freeEventList(stale, gpa_alloc);
+                const snapshot = try audio.Snapshot.init(gpa_alloc, &project);
+                if (engine.pending.swap(snapshot, .acq_rel)) |stale| {
+                    stale.deinit();
                 }
                 engine.status.playing.store(true, .release);
             }
@@ -186,8 +288,8 @@ pub fn UITask() !dvui.App.Result {
         }
         if (show_pop_win.*) {
             var win = dvui.popWindow(@src(), .{ .title = "Project Settings", .open_flag = show_pop_win, .pop_flag = popped }, .{ .min_size_content = .{ .w = 300, .h = 600 } });
-            if (try renderProjectSettings() == .close) return .close;
             defer win.deinit();
+            if (try renderProjectSettings() == .close) return .close;
         }
     }
     // Step sequencer row
@@ -206,10 +308,17 @@ pub fn UITask() !dvui.App.Result {
         if (dvui.firstFrame(vpanel.data().id)) vpanel.split_ratio.* = 0.2;
 
         if (vpanel.showFirst()) {
-            var vbox = dvui.box(@src(), .{}, .{ .expand = .both, .background = true, .border = .all(1) });
-            defer vbox.deinit();
+            var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .both, .background = true, .border = .all(1) });
+            defer hbox.deinit();
 
-            dvui.label(@src(), "Top", .{}, .{});
+            try renderClipPanel();
+
+            {
+                var instrument_box = dvui.box(@src(), .{}, .{ .background = true, .border = .all(1) });
+                defer instrument_box.deinit();
+
+                dvui.label(@src(), "Instr", .{}, .{ .gravity_x = 0.5, .font = dvui.Font.theme(.heading) });
+            }
         }
 
         if (vpanel.showSecond()) {
@@ -228,7 +337,7 @@ pub fn audioTask() !void {
     const clock: std.Io.Clock = .awake;
 
     while (!audio_stop) {
-        if (engine.retired.swap(null, .acq_rel)) |old| audio.freeEventList(old, gpa_alloc);
+        if (engine.retired.swap(null, .acq_rel)) |old| old.deinit();
         try std.Io.sleep(io, duration, clock);
     }
 }
@@ -262,37 +371,55 @@ pub fn menu() ?dvui.App.Result {
 pub fn appInit(win: *dvui.Window) !void {
     _ = win;
 
+    // Allocator setup
     gpa = .init(std.heap.page_allocator, .{});
     gpa_alloc = gpa.allocator();
 
+    // Init project
     project = .init(gpa_alloc);
 
-    audio.synth = Synth.init(@floatFromInt(project.SR));
+    // Setup synth
+    const tri_synth = try gpa_alloc.create(TriSynth);
+    tri_synth.* = TriSynth.init(@floatFromInt(project.SR));
 
-    zaudio.init(gpa_alloc);
+    const sine_synth = try gpa_alloc.create(SineSynth);
+    sine_synth.* = SineSynth.init(@floatFromInt(project.SR));
 
-    var config = zaudio.Device.Config.init(.playback);
-    config.playback.format = .float32;
-    config.playback.channels = 2;
-    config.sample_rate = project.SR;
-    config.data_callback = audio.audioCallback;
+    const sine_id = try project.addInstrument(gpa_alloc, instrument.wrap(SineSynth, sine_synth));
+    const tri_id = try project.addInstrument(gpa_alloc, instrument.wrap(TriSynth, tri_synth));
 
+    // Create audio engine
     engine = try gpa_alloc.create(audio.Engine);
     engine.* = .{};
 
     project.audio_engine = engine;
 
+    // Setup zaudio
+    zaudio.init(gpa_alloc);
+
+    // Configure zaudio device
+    var config = zaudio.Device.Config.init(.playback);
+    config.playback.format = .float32;
+    config.playback.channels = 2;
+    config.sample_rate = project.SR;
+    config.data_callback = audio.audioCallback;
     config.user_data = engine;
 
     audio_device = try zaudio.Device.create(null, config);
     try audio_device.start();
 
-    const trackid = try project.addTrack(gpa_alloc, try .init(gpa_alloc, &audio.synth));
-    _ = try project.addTrack(gpa_alloc, try .init(gpa_alloc, &audio.synth));
-    const clip = try project.addClip(gpa_alloc, try .init(gpa_alloc));
+    // Create first track
+    const trackid = try project.addTrack(gpa_alloc, try .init(gpa_alloc, tri_id));
+    _ = try project.addTrack(gpa_alloc, try .init(gpa_alloc, sine_id));
+
+    // Create first clip
+    const clip = try project.addClip(gpa_alloc, try .init(gpa_alloc, .{}));
     const clipPtr = project.clip_map.get(clip) orelse return error.ClipNotFound;
+    gpa_alloc.free(clipPtr.name);
+    clipPtr.name = try std.fmt.allocPrint(gpa_alloc, "Clip {}", .{clip});
     _ = try project.track_map.get(trackid).?.addClip(gpa_alloc, clipPtr);
 
+    // Init components
     piano_roll = PianoRoll.init(&project, clipPtr, gpa_alloc);
     track_arranger = TrackArrange.init(&project, gpa_alloc);
     track_arranger.setSelected(clipPtr);

@@ -285,7 +285,7 @@ pub const PianoRoll = struct {
             const x = @as(f32, @floatFromInt(self.stepsToPositions(n.start))) * self.cell_w();
             const y = @as(f32, @floatFromInt(top_pitch - n.pitch)) * self.cell_h();
             const w = @as(f32, @floatFromInt(self.stepsToPositions(n.duration))) * self.cell_w();
-            drawing.fillRect(rs, x + 1, y + 1, w - 2, self.cell_h() - 2, drawing.DAWColors.NOTE_COLOR);
+            drawing.fillRect(rs, x + 1, y + 1, w - 2, self.cell_h() - 2, self.midi_track.style.color);
         }
 
         // HACK: slow as shit, but optimize later
