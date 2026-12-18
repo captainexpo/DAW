@@ -31,6 +31,14 @@ pub fn build(b: *std.Build) void {
     const dvui_dep = b.dependency("dvui", .{ .target = target, .optimize = optimize, .backend = .sdl3 });
     exe.root_module.addImport("dvui", dvui_dep.module("dvui_sdl3"));
 
+    // MIDI Lib
+    const noteself = b.dependency("noteself", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.addImport("noteself", noteself.module("noteself"));
+
+
     b.installArtifact(exe);
 
     const exe_check = b.addExecutable(.{

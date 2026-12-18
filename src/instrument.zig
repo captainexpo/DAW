@@ -11,6 +11,9 @@ pub const Instrument = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    // Name
+    kind: []const u8,
+
     pub const VTable = struct {
         noteOn: *const fn (*anyopaque, pitch: u7, velocity: f32) void,
         noteOff: *const fn (*anyopaque, pitch: u7) void,
@@ -33,18 +36,14 @@ pub const Instrument = struct {
         self.vtable.allNotesOff(self.ptr);
     }
 
-    /// Renders into an interleaved buffer of `out.len / channels` frames.
     pub fn render(self: Instrument, out: []f32, channels: u32) void {
         self.vtable.render(self.ptr,out, channels);
     }
 
-    /// Frees the instrument. It must have been allocated with `alloc`.
     pub fn deinit(self: Instrument, alloc: std.mem.Allocator) void {
         self.vtable.deinit(self.ptr, alloc);
     }
 
-    /// A fresh, independent instance of the same kind of instrument
-    /// (same settings, no sounding voices).
     pub fn clone(self: Instrument, alloc: std.mem.Allocator) anyerror!Instrument {
         return self.vtable.clone(self.ptr, alloc);
     }
@@ -67,8 +66,6 @@ pub fn wrap(comptime T: type, impl: *T) Instrument {
             a.destroy(cast(p));
         }
         fn clone(p: *anyopaque, a: std.mem.Allocator) anyerror!Instrument {
-            // Types that own external resources (e.g. a VST plugin instance)
-            // provide their own clone; simple synths are rebuilt from init.
             if (@hasDecl(T, "clone")) return wrap(T, try cast(p).clone(a));
             const new = try a.create(T);
             new.* = T.init(cast(p).sample_rate);
@@ -80,5 +77,5 @@ pub fn wrap(comptime T: type, impl: *T) Instrument {
             .render = render, .deinit = deinit, .clone = clone, .reset = reset,
         };
     };
-    return .{ .ptr = impl, .vtable = &gen.vtable };
+    return .{ .ptr = impl, .vtable = &gen.vtable, .kind = if (@hasDecl(T, "kind")) T.kind else @typeName(T) };
 }

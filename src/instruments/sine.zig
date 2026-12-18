@@ -10,6 +10,9 @@ const Voice = struct {
 };
 
 pub const Synth = struct {
+    pub const kind = "sine";
+    pub const label = "Sine";
+
     voices: [16]Voice = @splat(.{}),
     sample_rate: f32,
     k_attack: f32, // envelope coefficients
@@ -69,11 +72,11 @@ pub const Synth = struct {
     }
 
     fn pickVoice(self: *Synth, pitch: u8) *Voice {
-        // 1. Same pitch already sounding: retrigger it instead of stacking.
+        // Same pitch already sounding
         for (&self.voices) |*v| if (v.active and v.pitch == pitch) return v;
-        // 2. A free voice.
+        // A free voice.
         for (&self.voices) |*v| if (!v.active) return v;
-        // 3. All busy: steal the quietest.
+        // All busy
         var best = &self.voices[0];
         for (&self.voices) |*v| {
             if (v.amp < best.amp) best = v;

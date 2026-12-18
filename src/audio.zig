@@ -116,6 +116,7 @@ pub const Engine = struct {
     // Only the audio thread touches these
     current: ?*Snapshot = null,
     n0: u64 = 0,
+    limiter_gain: f32 = 1,
 
     scratch: [MAX_FRAMES * MAX_CHANNELS]f32 = undefined,
 };
@@ -155,7 +156,7 @@ pub fn audioCallback(
     const out: [*]f32 = @ptrCast(@alignCast(output.?));
     // const buf = out[0 .. frame_count * channels];
 
-    // 1. Adopt a new event list, restarting from the top
+    // Get new event list
     if (engine.retired.load(.acquire) == null) {
         if (engine.pending.swap(null, .acq_rel)) |new| {
             if (engine.current) |old| engine.retired.store(old, .release);
@@ -181,7 +182,6 @@ pub fn audioCallback(
         engine.status.playhead_sample.store(target, .monotonic);
     }
 
-    // 2. Not playing: just let held notes ring out / stay silent
     const list = engine.current orelse return; //synth.render(buf, channels);
     if (!engine.status.playing.load(.acquire)) return; //synth.render(buf, channels);
 
@@ -189,7 +189,7 @@ pub fn audioCallback(
         if (t.mix.solo.load(.monotonic)) break true;
     } else false;
 
-    // 3. Fire every event inside [n0, n0 + N), rendering up to each one
+    // Fire every event inside [n0, n0 + N)
     const n0 = engine.n0;
     const N: u64 = frame_count;
 
@@ -206,7 +206,6 @@ pub fn audioCallback(
         t.last_gain = target_gain;
         if (start_gain == 0 and target_gain == 0) continue;
 
-        // scratch/out are this callback's buffer (interleaved), not song position
         const step = (target_gain - start_gain) / @as(f32, @floatFromInt(frame_count));
         for (0..frame_count) |f| {
             const g = start_gain + step * @as(f32, @floatFromInt(f + 1));
@@ -217,10 +216,34 @@ pub fn audioCallback(
         }
     }
 
-    // 4. Advance the transport
+    // To prevent popping and whatnot
+    limitMaster(engine, out[0 .. frame_count * channels], channels);
+
     engine.n0 += N;
 
     engine.status.playhead_sample.store(engine.n0, .monotonic);
+}
+
+const LIMITER_CEILING: f32 = 0.98;
+const LIMITER_RELEASE_SECONDS: f32 = 0.15;
+
+fn limitMaster(engine: *Engine, buf: []f32, channels: u32) void {
+    const sr: f32 = @floatFromInt(if (engine.sample_rate != 0) engine.sample_rate else 48000);
+    const release_k = 1.0 - @exp(-1.0 / (LIMITER_RELEASE_SECONDS * sr));
+    var gain = engine.limiter_gain;
+
+    var f: usize = 0;
+    while (f * channels < buf.len) : (f += 1) {
+        const frame = buf[f * channels ..][0..channels];
+        var peak: f32 = 0;
+        for (frame) |x| peak = @max(peak, @abs(x));
+
+        gain += (1.0 - gain) * release_k;
+        if (peak * gain > LIMITER_CEILING) gain = LIMITER_CEILING / peak;
+
+        for (frame) |*x| x.* *= gain;
+    }
+    engine.limiter_gain = gain;
 }
 
 fn renderTrack(track: *TrackPlayback, buf: []f32, n0: usize, N: usize, channels: u32) void {

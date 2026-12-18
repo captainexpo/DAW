@@ -5,6 +5,8 @@ const instrument = @import("instrument.zig");
 const data = @import("data.zig");
 const audio = @import("audio.zig");
 const drawing = @import("drawing.zig");
+const project_io = @import("project_io.zig");
+const registry = @import("instruments/registry.zig");
 
 const PianoRoll = @import("components/pianoroll.zig").PianoRoll;
 const TrackArrange = @import("components/tracks.zig").TrackArrange;
@@ -70,6 +72,13 @@ fn renderTabPanel() !void {
         },
         .track => {
             _ = track_arranger.trackArranger();
+            if (track_arranger.instrument_request) |req| {
+                track_arranger.instrument_request = null;
+                changeInstrument(req.track, req.kind) catch |err| {
+                    dvui.log.err("Failed to change instrument: {}", .{err});
+                    dvui.toast(@src(), .{ .message = "Failed to change instrument" });
+                };
+            }
         },
     }
 }
@@ -343,7 +352,6 @@ pub fn audioTask() !void {
 }
 
 pub fn menu() ?dvui.App.Result {
-    dvui.Examples.demo(.full);
     var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{ .style = .window, .background = true, .expand = .horizontal });
     defer hbox.deinit();
 
@@ -353,6 +361,26 @@ pub fn menu() ?dvui.App.Result {
     if (dvui.menuItemLabel(@src(), "File", .{ .submenu = true }, .{ .tag = "first-focusable" })) |r| {
         var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{});
         defer fw.deinit();
+
+        if (dvui.menuItemLabel(@src(), "Load from File", .{}, .{ .expand = .horizontal }) != null) {
+            m.close();
+            fileAction(.load);
+        }
+
+        if (dvui.menuItemLabel(@src(), "Save to File", .{}, .{ .expand = .horizontal }) != null) {
+            m.close();
+            fileAction(.save);
+        }
+
+        if (dvui.menuItemLabel(@src(), "Export as Midi", .{}, .{ .expand = .horizontal }) != null) {
+            m.close();
+            fileAction(.export_midi);
+        }
+
+        if (dvui.menuItemLabel(@src(), "Import Midi", .{}, .{ .expand = .horizontal }) != null) {
+            m.close();
+            fileAction(.import_midi);
+        }
 
         if (dvui.menuItemLabel(@src(), "Close Menu", .{}, .{ .expand = .horizontal }) != null) {
             m.close();
@@ -366,6 +394,166 @@ pub fn menu() ?dvui.App.Result {
     }
 
     return null;
+}
+
+const FileAction = enum { load, save, export_midi, import_midi };
+
+const PROJECT_FILTERS: []const []const u8 = &.{"*.json"};
+const MIDI_FILTERS: []const []const u8 = &.{ "*.mid", "*.midi" };
+
+/// Asks for a path with a native dialog, then runs `action` on it. Errors are shown as toasts.
+fn fileAction(action: FileAction) void {
+    if (dvui.backend.kind == .web or !dvui.useTinyFileDialogs) {
+        dvui.toast(@src(), .{ .message = "File dialogs are not available" });
+        return;
+    }
+    const arena = dvui.currentWindow().arena();
+
+    const maybe_path = switch (action) {
+        .load => dvui.dialogNativeFileOpen(arena, .{ .title = "Load Project", .filters = PROJECT_FILTERS, .filter_description = "Project files" }),
+        .save => dvui.dialogNativeFileSave(arena, .{ .title = "Save Project", .filters = PROJECT_FILTERS, .filter_description = "Project files" }),
+        .export_midi => dvui.dialogNativeFileSave(arena, .{ .title = "Export as MIDI", .filters = MIDI_FILTERS, .filter_description = "MIDI files" }),
+        .import_midi => dvui.dialogNativeFileOpen(arena, .{ .title = "Import MIDI", .filters = MIDI_FILTERS, .filter_description = "MIDI files" }),
+    } catch |err| {
+        dvui.log.err("File dialog failed: {}", .{err});
+        return;
+    };
+    const chosen = maybe_path orelse return; // cancelled
+
+    const path = switch (action) {
+        .load, .import_midi => chosen,
+        .save => withExtension(arena, chosen, &.{".json"}),
+        .export_midi => withExtension(arena, chosen, &.{ ".mid", ".midi" }),
+    } catch return;
+
+    const order = track_arranger.track_arrange_order.items;
+    const result = switch (action) {
+        .load => if (project_io.load(gpa_alloc, io, path, project.SR)) |l| openProject(l) else |err| err,
+        .import_midi => if (project_io.importMidi(gpa_alloc, io, path, project.SR)) |l| openProject(l) else |err| err,
+        .save => project_io.save(gpa_alloc, io, &project, order, path),
+        .export_midi => project_io.exportMidi(gpa_alloc, io, &project, order, path),
+    };
+
+    const verb = switch (action) {
+        .load => "load",
+        .save => "save",
+        .export_midi => "export",
+        .import_midi => "import",
+    };
+    if (result) |_| {
+        const msg = std.fmt.allocPrint(arena, "{s} {s}", .{ switch (action) {
+            .load => "Loaded",
+            .save => "Saved",
+            .export_midi => "Exported",
+            .import_midi => "Imported",
+        }, std.fs.path.basename(path) }) catch return;
+        dvui.toast(@src(), .{ .message = msg });
+    } else |err| {
+        dvui.log.err("Failed to {s} {s}: {}", .{ verb, path, err });
+        const msg = std.fmt.allocPrint(arena, "Failed to {s}: {s}", .{ verb, @errorName(err) }) catch return;
+        dvui.toast(@src(), .{ .message = msg });
+    }
+}
+
+/// `path`, with `exts[0]` appended unless it already ends in one of `exts`.
+fn withExtension(alloc: std.mem.Allocator, path: []const u8, exts: []const []const u8) ![]const u8 {
+    for (exts) |ext| {
+        if (std.ascii.endsWithIgnoreCase(path, ext)) return path;
+    }
+    return std.mem.concat(alloc, u8, &.{ path, exts[0] });
+}
+
+/// Stops the audio callback and frees every playback snapshot, so tracks and
+/// instruments can be freed or replaced safely. Follow with `resumeAudio`.
+fn haltAudio() !void {
+    try audio_device.stop(); // blocks until the callback has returned
+    if (engine.pending.swap(null, .acq_rel)) |s| s.deinit();
+    if (engine.retired.swap(null, .acq_rel)) |s| s.deinit();
+    if (engine.current) |s| s.deinit();
+    engine.current = null;
+}
+
+fn resumeAudio() void {
+    audio_device.start() catch |err| dvui.log.err("Failed to restart audio: {}", .{err});
+}
+
+/// Gives a track a new instrument of `kind`. Playback carries on from the
+/// same position if it was running.
+fn changeInstrument(track_id: data.TrackId, kind: []const u8) !void {
+    const track = project.track_map.get(track_id) orelse return error.TrackNotFound;
+    const new = try registry.create(gpa_alloc, kind, @floatFromInt(project.SR));
+
+    const was_playing = engine.status.playing.load(.acquire);
+    const playhead = engine.status.playhead_sample.load(.monotonic);
+
+    haltAudio() catch |err| {
+        new.deinit(gpa_alloc);
+        return err;
+    };
+    defer resumeAudio();
+
+    project.replaceInstrument(gpa_alloc, track.instrument_id, new) catch |err| {
+        new.deinit(gpa_alloc);
+        return err;
+    };
+
+    if (was_playing) {
+        // The old snapshot was freed with the old instrument; rebuild and seek back
+        const snapshot = audio.Snapshot.init(gpa_alloc, &project) catch |err| {
+            engine.status.playing.store(false, .release);
+            project.stopPlaying();
+            return err;
+        };
+        engine.pending.store(snapshot, .release);
+        engine.status.seek_request.store(playhead, .monotonic);
+    }
+}
+
+/// Replaces the open project with `loaded`, taking ownership of it.
+fn openProject(loaded_project: project_io.Loaded) !void {
+    var loaded = loaded_project;
+    errdefer {
+        loaded.project.deinit(gpa_alloc);
+        gpa_alloc.free(loaded.order);
+    }
+
+    // Make sure there's a clip for the piano roll to show
+    if (loaded.project.clip_map.count() == 0) {
+        const clip = try data.MidiClip.init(gpa_alloc, .{});
+        const id = loaded.project.addClip(gpa_alloc, clip) catch |err| {
+            clip.deinit(gpa_alloc);
+            return err;
+        };
+        gpa_alloc.free(clip.name);
+        clip.name = try std.fmt.allocPrint(gpa_alloc, "Clip {}", .{id});
+    }
+
+    // Halt the audio callback so it can't touch the old project's tracks or instruments
+    engine.status.playing.store(false, .release);
+    try haltAudio();
+    defer resumeAudio();
+
+    engine.n0 = 0;
+    engine.status.playhead_sample.store(0, .monotonic);
+    engine.status.seek_request.store(audio.AudioStatus.no_seek, .monotonic);
+
+    // Nothing below can fail, so the swap is all-or-nothing
+    project.deinit(gpa_alloc);
+    project = loaded.project;
+    project.audio_engine = engine;
+
+    track_arranger.track_arrange_order.deinit(gpa_alloc);
+    track_arranger.track_arrange_order = .fromOwnedSlice(loaded.order);
+    track_arranger.drag = .{};
+    piano_roll.drag = .{};
+
+    var id: data.ClipId = 1;
+    while (id <= project.largest_clipid) : (id += 1) {
+        if (project.clip_map.get(id)) |clip| {
+            selectClip(clip);
+            break;
+        }
+    }
 }
 
 pub fn appInit(win: *dvui.Window) !void {
@@ -390,7 +578,7 @@ pub fn appInit(win: *dvui.Window) !void {
 
     // Create audio engine
     engine = try gpa_alloc.create(audio.Engine);
-    engine.* = .{};
+    engine.* = .{ .sample_rate = project.SR };
 
     project.audio_engine = engine;
 

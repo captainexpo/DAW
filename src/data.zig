@@ -19,7 +19,7 @@ pub const TimeSignature = struct {
     per_measure: u32 = 4, // numerator: notes per measure
     note: u32 = 4, // denominator: which note value gets counted (4 = quarter, 8 = eighth)
 
-    /// Steps in one denominator note (e.g. an eighth is half a quarter)
+    // Steps in one denominator note
     pub fn stepsPerUnit(self: TimeSignature, steps_per_quarter: u32) u32 {
         return steps_per_quarter * 4 / self.note;
     }
@@ -28,8 +28,8 @@ pub const TimeSignature = struct {
         return self.per_measure * self.stepsPerUnit(steps_per_quarter);
     }
 
-    /// Steps between beat lines. Compound meters (6/8, 9/8, 12/8) are felt
-    /// in dotted groups of three.
+    // Steps between beat lines. Compound meters (6/8, 9/8, 12/8) are felt
+    // in dotted groups of three.
     pub fn stepsPerBeat(self: TimeSignature, steps_per_quarter: u32) u32 {
         const unit = self.stepsPerUnit(steps_per_quarter);
         return if (self.per_measure % 3 == 0 and self.per_measure > 3) unit * 3 else unit;
@@ -146,8 +146,8 @@ pub const Project = struct {
         return self.largest_instrumentid;
     }
 
-    /// Adds a track with its own new instance of the same kind of instrument as `template`.
-    /// Tracks must not share an instrument: each track renders it separately.
+    // Adds a track with its own new instance of the same kind of instrument as `template`.
+    // Tracks must not share an instrument: each track renders it separately.
     pub fn addTrackLike(self: *Project, alloc: std.mem.Allocator, template: InstrumentId) !TrackId {
         const inst = try self.instrument_map.get(template).?.clone(alloc);
         const inst_id = self.addInstrument(alloc, inst) catch |err| {
@@ -159,6 +159,12 @@ pub const Project = struct {
         return self.addTrack(alloc, track);
     }
 
+
+    pub fn replaceInstrument(self: *Project, alloc: std.mem.Allocator, id: InstrumentId, new: Instrument) !void {
+        const slot = self.instrument_map.getPtr(id) orelse return error.InstrumentNotFound;
+        slot.*.deinit(alloc);
+        slot.* = new;
+    }
 
     pub fn removeTrack(self: *Project, alloc: std.mem.Allocator, track: TrackId) !void {
         _ = alloc;
@@ -189,6 +195,8 @@ pub const Project = struct {
             }
             self.instrument_map.deinit();
         }
+
+        self.history.deinit();
     }
 
     pub fn dbgPrintHistory(self: *Project) void {
@@ -252,7 +260,7 @@ pub const ClipHandle = struct {
     clip: u32,
 };
 
-/// Mixer state shared with the audio thread (UI writes, audio reads).
+// Mixer state shared with the audio thread
 pub const TrackMix = struct {
     gain: std.atomic.Value(f32) = .init(1.0), // linear
     mute: std.atomic.Value(bool) = .init(false),

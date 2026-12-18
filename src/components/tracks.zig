@@ -4,6 +4,12 @@ const data = @import("../data.zig");
 const ClipHandle = data.ClipHandle;
 const griddrag = @import("../griddrag.zig");
 const drawing = @import("../drawing.zig");
+const registry = @import("../instruments/registry.zig");
+
+pub const InstrumentRequest = struct {
+    track: data.TrackId,
+    kind: []const u8,
+};
 
 pub const TrackArrange = struct {
     project: *data.Project,
@@ -26,7 +32,9 @@ pub const TrackArrange = struct {
 
     selected_clip: ?*data.MidiClip = null,
 
-    // Scroll state of the header column; its vertical position follows scroll_info
+    instrument_request: ?InstrumentRequest = null,
+
+    // Scroll state of the header column
     header_scroll_info: dvui.ScrollInfo = .{ .horizontal = .none, .vertical = .auto },
 
     pub fn init(project: *data.Project, allocator: std.mem.Allocator) TrackArrange {
@@ -142,6 +150,26 @@ pub const TrackArrange = struct {
                         .gravity_y = 0.5,
                         .min_size_content = .all(14),
                     });
+                }
+
+                // Instrument
+                {
+                    const current_kind = if (self.project.instrument_map.get(trackobj.instrument_id)) |inst| inst.kind else "";
+                    const current_idx = registry.indexOf(current_kind);
+
+                    var dd: dvui.DropdownWidget = undefined;
+                    dd.init(@src(), .{
+                        .selected_index = current_idx,
+                        .label = if (current_idx) |ci| registry.entries[ci].label else "Unknown",
+                    }, .{ .expand = .horizontal, .margin = .{ .y = 4 } });
+                    if (dd.dropped()) {
+                        for (registry.entries, 0..) |entry, ei| {
+                            if (dd.addChoiceLabel(entry.label) and current_idx != ei) {
+                                self.instrument_request = .{ .track = track, .kind = entry.kind };
+                            }
+                        }
+                    }
+                    dd.deinit();
                 }
 
                 // Mute / solo

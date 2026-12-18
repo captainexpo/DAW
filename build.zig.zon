@@ -12,6 +12,10 @@
             .url = "git+https://github.com/zig-gamedev/zaudio.git#2823eee6d1081703a282e43d1a9439dd1b1ef2d0",
             .hash = "zaudio-0.11.0-dev-_M-91hV9QQDDAxcE4rPrEU90b3yiP25XYL1215u9M4sj",
         },
+        .noteself = .{
+            .url = "git+https://github.com/mariuaas/noteself.git#30b6b0fd46ae2799f0db8d4a5bfa4020bd4d4a1b",
+            .hash = "noteself-0.1.0-JUpT1Xn8AQDIAT0YMOY6btokZQbxBNazSFZf-Aqbvdah",
+        },
     },
     .paths = .{
         "build.zig",
