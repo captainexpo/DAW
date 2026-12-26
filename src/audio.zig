@@ -23,20 +23,18 @@ pub const TrackPlayback = struct {
 
         for (track.clips.items) |clip| {
             const clip_start = clip.start * steps_per_measure; // if start is in measures
-            const clip_steps = clip.duration * steps_per_measure;
 
             for (clip.parent.notes.items) |note| {
-                if (note.start >= clip_steps) break; // sorted, so the rest are past the end too
-                const rel_end = @min(note.end(), clip_steps);
+                const range = clip.visibleRange(note, steps_per_measure) orelse continue;
 
                 try events.append(allocator, .{
-                    .sample = stepToSample(clip_start + note.start, project.tempo, project.steps_per_quarter, project.SR),
+                    .sample = stepToSample(clip_start + range.start, project.tempo, project.steps_per_quarter, project.SR),
                     .kind = .on,
                     .pitch = note.pitch,
                     .velocity = note.velocity,
                 });
                 try events.append(allocator, .{
-                    .sample = stepToSample(clip_start + rel_end, project.tempo, project.steps_per_quarter, project.SR),
+                    .sample = stepToSample(clip_start + range.end, project.tempo, project.steps_per_quarter, project.SR),
                     .kind = .off,
                     .pitch = note.pitch,
                     .velocity = note.velocity,
@@ -64,6 +62,7 @@ pub const TrackPlayback = struct {
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator, // owns `tracks` and every `events` slice
     tracks: []TrackPlayback,
+    start_sample: u64, // playback begins here
     // tempo: f64,
     // steps_per_beat: u32,
 
@@ -72,15 +71,18 @@ pub const Snapshot = struct {
         var alloc = arena.allocator();
         const tracks = try alloc.alloc(TrackPlayback, project.track_map.count());
 
+        const start_sample = startSample(project);
         var iter = project.track_map.valueIterator();
         var i: usize = 0;
         while (iter.next()) |val| : (i += 1) {
             tracks[i] = try TrackPlayback.init(project, val.*, alloc);
+            tracks[i].next = firstEventAtOrAfter(tracks[i].items, start_sample);
         }
         const snap = try alloc.create(Snapshot);
         snap.* = .{
             .arena = arena,
             .tracks = tracks,
+            .start_sample = start_sample,
             // .tempo = tempo,
             // .steps_per_beat = steps_per_beat,
         };
@@ -123,8 +125,13 @@ pub const Engine = struct {
 
 fn eventLessThan(_: void, a: Event, b: Event) bool {
     if (a.sample != b.sample) return a.sample < b.sample;
+
     // Same sample: note-offs first, so a note ending where the next same-pitch note starts doesn't cut it
     return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+}
+
+pub fn startSample(project: *const data.Project) u64 {
+    return stepToSample(project.startStep(), project.tempo, project.steps_per_quarter, project.SR);
 }
 
 fn stepToSample(step: u64, bpm: f64, steps_per_quarter: u32, sample_rate: u32) u64 {
@@ -161,7 +168,7 @@ pub fn audioCallback(
         if (engine.pending.swap(null, .acq_rel)) |new| {
             if (engine.current) |old| engine.retired.store(old, .release);
             engine.current = new;
-            engine.n0 = 0;
+            engine.n0 = new.start_sample;
             if (engine.current) |list| {
                 for (list.tracks) |*t| t.instrument.allNotesOff();
             }

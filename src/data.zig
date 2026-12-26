@@ -13,6 +13,8 @@ pub const PPQ: u32 = 960;
 
 // Beats = ticks / PPQ
 
+pub const MAX_START_MEASURE: u32 = 9999;
+
 pub const ClipRef = usize;
 
 pub const TimeSignature = struct {
@@ -41,7 +43,7 @@ pub const TrackId = u32;
 pub const InstrumentId = u32;
 
 pub const NoteEdit = struct { clip: ClipId, note: Note };
-pub const ClipEdit = struct { track: TrackId, clip: ClipId, start: u32, duration: u32 };
+pub const ClipEdit = struct { track: TrackId, clip: ClipId, start: u32, duration: u32, offset: i32 };
 
 pub const UIEvent = union(enum) {
     note_place: NoteEdit,
@@ -60,6 +62,14 @@ pub const UIEvent = union(enum) {
             .clip_delete => |edit| return .{ .clip_place = edit },
             .clip_move => |move| return .{ .clip_move = .{ .track = move.track, .clip = move.clip, .from = move.to, .to = move.from } },
         }
+    }
+
+    pub fn usesTrack(self: UIEvent, track: TrackId) bool {
+        return switch (self) {
+            .note_place, .note_delete, .note_move => false,
+            .clip_place, .clip_delete => |edit| edit.track == track,
+            .clip_move => |move| move.from.track == track or move.to.track == track,
+        };
     }
 
     pub fn dbgPrint(self: UIEvent) void {
@@ -97,6 +107,9 @@ pub const Project = struct {
 
     playhead_pos: u32 = 0, // in steps
 
+    /// Where Play starts from and Stop returns to, in measures
+    start_measure: u32 = 0,
+
     steps_per_quarter: u32 = 16,
 
     largest_clipid: ClipId = 0,
@@ -112,6 +125,10 @@ pub const Project = struct {
             .instrument_map = .init(allocator),
             .history = .init(allocator),
         };
+    }
+
+    pub fn startStep(self: *const Project) u32 {
+        return self.start_measure * self.time_signature.stepsPerMeasure(self.steps_per_quarter);
     }
 
     pub fn addClip(self: *Project, alloc: std.mem.Allocator, clip: *MidiClip) !ClipId {
@@ -146,8 +163,6 @@ pub const Project = struct {
         return self.largest_instrumentid;
     }
 
-    // Adds a track with its own new instance of the same kind of instrument as `template`.
-    // Tracks must not share an instrument: each track renders it separately.
     pub fn addTrackLike(self: *Project, alloc: std.mem.Allocator, template: InstrumentId) !TrackId {
         const inst = try self.instrument_map.get(template).?.clone(alloc);
         const inst_id = self.addInstrument(alloc, inst) catch |err| {
@@ -166,9 +181,19 @@ pub const Project = struct {
         slot.* = new;
     }
 
-    pub fn removeTrack(self: *Project, alloc: std.mem.Allocator, track: TrackId) !void {
-        _ = alloc;
-        _ = self.track_map.remove(track);
+    pub fn removeTrack(self: *Project, alloc: std.mem.Allocator, id: TrackId) void {
+        const track = (self.track_map.fetchRemove(id) orelse return).value;
+        if (self.instrument_map.fetchRemove(track.instrument_id)) |inst| inst.value.deinit(alloc);
+        track.deinit(alloc);
+
+        var kept: usize = 0;
+        for (self.history.items.items) |event| {
+            if (event.usesTrack(id)) continue;
+            self.history.items.items[kept] = event;
+            kept += 1;
+        }
+        self.history.items.shrinkRetainingCapacity(kept);
+        self.history.len = kept;
     }
 
     pub fn deinit(self: *Project, allocator: std.mem.Allocator) void {
@@ -233,11 +258,11 @@ pub const Project = struct {
                 return .{ .note_move = self.clip_map.get(move.clip).?.addNote(allocator, move.to) };
             },
             .clip_place => |edit| {
-                const instance: MidiClipInstance = .{ .duration = edit.duration, .start = edit.start, .parent = self.clip_map.get(edit.clip).? };
+                const instance: MidiClipInstance = .{ .duration = edit.duration, .start = edit.start, .offset = edit.offset, .parent = self.clip_map.get(edit.clip).? };
                 return .{ .clip_place = self.track_map.get(edit.track).?.addClipInstance(allocator, instance) catch return .{ .clip_place = null } };
             },
             .clip_delete => |edit| {
-                const instance: MidiClipInstance = .{ .duration = edit.duration, .start = edit.start, .parent = self.clip_map.get(edit.clip).? };
+                const instance: MidiClipInstance = .{ .duration = edit.duration, .start = edit.start, .offset = edit.offset, .parent = self.clip_map.get(edit.clip).? };
                 return .{ .clip_delete = self.track_map.get(edit.track).?.removeClipInstance(allocator, instance) };
             },
             .clip_move => |move| {
@@ -355,6 +380,9 @@ pub const Track = struct {
 pub const MidiClipInstance = struct {
     start: u32, // in measures
     duration: u32, // in measures
+    /// Where the left edge sits within the parent clip, in measures. Positive
+    /// trims the clip's beginning, negative leaves empty space before it.
+    offset: i32 = 0,
     parent: *MidiClip,
 
     pub fn init(parent_track: *Track, instanceof: *MidiClip) !MidiClipInstance {
@@ -368,6 +396,28 @@ pub const MidiClipInstance = struct {
 
     pub inline fn end(self: MidiClipInstance) u32 {
         return self.start + self.duration;
+    }
+
+    /// This instance with new bounds. Moving carries the contents along;
+    /// resizing (from either edge) keeps them in place on the timeline.
+    pub fn withBounds(self: MidiClipInstance, start: u32, duration: u32) MidiClipInstance {
+        var new = self;
+        new.start = start;
+        new.duration = duration;
+        if (duration != self.duration) new.offset += @as(i32, @intCast(start)) - @as(i32, @intCast(self.start));
+        return new;
+    }
+
+    pub const StepRange = struct { start: u32, end: u32 };
+
+    /// The part of `note` inside this instance, in steps from the instance's
+    /// left edge, or null if it's entirely outside.
+    pub fn visibleRange(self: MidiClipInstance, note: Note, steps_per_measure: u32) ?StepRange {
+        const shift = @as(i64, self.offset) * steps_per_measure;
+        const start = @max(0, @as(i64, note.start) - shift);
+        const stop = @min(@as(i64, self.duration) * steps_per_measure, @as(i64, note.end()) - shift);
+        if (start >= stop) return null;
+        return .{ .start = @intCast(start), .end = @intCast(stop) };
     }
 };
 

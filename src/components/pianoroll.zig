@@ -290,7 +290,7 @@ pub const PianoRoll = struct {
 
         // HACK: slow as shit, but optimize later
 
-        var playhead_draw_offset: u32 = 0;
+        var clip_origin: i64 = 0; // timeline step where the clip's contents begin
         var do_draw_playhead = false;
         var trackiter = self.project.track_map.iterator();
         for1: while (trackiter.next()) |val| {
@@ -298,7 +298,7 @@ pub const PianoRoll = struct {
             for (track.clips.items) |clip| {
                 if (clip.parent == self.midi_track and clip.start * steps_per_measure <= self.project.playhead_pos) {
                     do_draw_playhead = true;
-                    playhead_draw_offset = clip.start * steps_per_measure;
+                    clip_origin = (@as(i64, clip.start) - clip.offset) * steps_per_measure;
                     break :for1;
                 }
             }
@@ -306,7 +306,7 @@ pub const PianoRoll = struct {
 
         // Playhead
         if (do_draw_playhead)
-            drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos -| playhead_draw_offset)) / @as(f32, @floatFromInt(self.project.steps_per_quarter)) * @as(f32, @floatFromInt(self.positions_per_quarter)) * self.cell_w(), 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
+            drawing.fillRect(rs, @as(f32, @floatFromInt(@max(0, @as(i64, self.project.playhead_pos) - clip_origin))) / @as(f32, @floatFromInt(self.project.steps_per_quarter)) * @as(f32, @floatFromInt(self.positions_per_quarter)) * self.cell_w(), 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
         _ = grid;
     }
 

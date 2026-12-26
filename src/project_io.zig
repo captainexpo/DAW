@@ -23,6 +23,7 @@ const SavedInstance = struct {
     clip: data.ClipId,
     start: u32,
     duration: u32,
+    offset: i32 = 0, // absent in older files
 };
 
 const SavedTrack = struct {
@@ -39,6 +40,7 @@ const SavedProject = struct {
     tempo: f64,
     time_signature: data.TimeSignature,
     steps_per_quarter: u32,
+    start_measure: u32 = 0, // absent in older files
     clips: []const SavedClip,
     /// In arrangement order
     tracks: []const SavedTrack,
@@ -70,7 +72,7 @@ pub fn save(gpa: std.mem.Allocator, io: std.Io, project: *const data.Project, or
 
         const instances = try arena.alloc(SavedInstance, track.clips.items.len);
         for (track.clips.items, instances) |ci, *si| {
-            si.* = .{ .clip = ci.parent.id, .start = ci.start, .duration = ci.duration };
+            si.* = .{ .clip = ci.parent.id, .start = ci.start, .duration = ci.duration, .offset = ci.offset };
         }
 
         out.* = .{
@@ -88,6 +90,7 @@ pub fn save(gpa: std.mem.Allocator, io: std.Io, project: *const data.Project, or
         .tempo = project.tempo,
         .time_signature = project.time_signature,
         .steps_per_quarter = project.steps_per_quarter,
+        .start_measure = project.start_measure,
         .clips = clips.items,
         .tracks = tracks,
     };
@@ -131,6 +134,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8, sample_rate: u
     project.tempo = saved.tempo;
     project.time_signature = ts;
     project.steps_per_quarter = saved.steps_per_quarter;
+    project.start_measure = @min(saved.start_measure, data.MAX_START_MEASURE);
 
     for (saved.clips) |sc| {
         if (sc.id == 0) return error.InvalidProject;
@@ -166,7 +170,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8, sample_rate: u
             errdefer track.deinit(gpa);
             for (st.clips) |si| {
                 const parent = project.clip_map.get(si.clip) orelse return error.InvalidProject;
-                _ = try track.addClipInstance(gpa, .{ .start = si.start, .duration = si.duration, .parent = parent });
+                _ = try track.addClipInstance(gpa, .{ .start = si.start, .duration = si.duration, .offset = si.offset, .parent = parent });
             }
             track.pan = std.math.clamp(st.pan, -1, 1);
             track.setVolume(st.volume);
@@ -245,15 +249,13 @@ pub fn exportMidi(gpa: std.mem.Allocator, io: std.Io, project: *const data.Proje
         // Same expansion as audio.TrackPlayback: instances start/last in measures
         for (track.clips.items) |clip| {
             const clip_start = @as(u64, clip.start) * steps_per_measure;
-            const clip_steps = @as(u64, clip.duration) * steps_per_measure;
 
             for (clip.parent.notes.items) |note| {
-                if (note.start >= clip_steps) break; // sorted
-                const rel_end = @min(@as(u64, note.end()), clip_steps);
+                const range = clip.visibleRange(note, steps_per_measure) orelse continue;
                 const vel: u7 = @intFromFloat(std.math.clamp(@round(note.velocity * 127.0), 1, 127));
 
-                const on_tick = stepToTick(clip_start + note.start, project.steps_per_quarter);
-                const off_tick = stepToTick(clip_start + rel_end, project.steps_per_quarter);
+                const on_tick = stepToTick(clip_start + range.start, project.steps_per_quarter);
+                const off_tick = stepToTick(clip_start + range.end, project.steps_per_quarter);
                 try events.append(arena, .{ .tick = on_tick, .event = .{ .midi = .{
                     .channel = channel,
                     .message = .{ .note_on = .{ .key = note.pitch, .velocity = vel } },

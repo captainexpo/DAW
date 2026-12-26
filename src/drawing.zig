@@ -24,6 +24,7 @@ pub fn drawText(rs: dvui.RectScale, text: []const u8, font: dvui.Font, color: dv
 pub const DAWColors = struct {
     pub const NOTE_COLOR: dvui.Color = .{ .r = 110, .g = 190, .b = 255, .a = 255 };
     pub const PLAYHEAD_COLOR: dvui.Color = .{ .r = 255, .g = 90, .b = 90, .a = 255 };
+    pub const START_MARKER_COLOR: dvui.Color = .{ .r = 100, .g = 220, .b = 120, .a = 255 };
     pub const BLACK_KEY_COLOR: dvui.Color = .{ .r = 36, .g = 36, .b = 42, .a = 255 };
     pub const WHITE_KEY_COLOR: dvui.Color = .{ .r = 50, .g = 50, .b = 58, .a = 255 };
     pub const SEPARATOR_COLOR: dvui.Color = .{ .r = 0x7e, .g = 0xaa, .b = 0xb1, .a = 255 };

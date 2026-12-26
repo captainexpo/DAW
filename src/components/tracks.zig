@@ -34,6 +34,9 @@ pub const TrackArrange = struct {
 
     instrument_request: ?InstrumentRequest = null,
 
+    // Handled by the app, which has to stop the audio thread first
+    remove_request: ?data.TrackId = null,
+
     // Scroll state of the header column
     header_scroll_info: dvui.ScrollInfo = .{ .horizontal = .none, .vertical = .auto },
 
@@ -66,11 +69,36 @@ pub const TrackArrange = struct {
     pub inline fn measure_w(self: TrackArrange) f32 { return self.measure_w_start * self.zoom.w; }
 
     pub fn trackArranger(self: *TrackArrange) void {
+        var ruler_wd: dvui.WidgetData = undefined;
+        {
+            var top = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal });
+            defer top.deinit();
+
+            {
+                var bar = dvui.box(@src(), .{ .dir = .horizontal }, .{ .min_size_content = .{ .w = 150 }, .padding = .{ .y = 4, .h = 4 } });
+                defer bar.deinit();
+
+                dvui.label(@src(), "Tracks", .{}, .{ .font = dvui.Font.theme(.heading), .gravity_y = 0.5, .padding = .{ .x = 4 } });
+                if (dvui.buttonIcon(@src(), "Add Track", dvui.entypo.plus, .{}, .{}, .{ .gravity_x = 1, .gravity_y = 0.5 })) {
+                    self.addTrack() catch |err| {
+                        dvui.log.err("Failed to add track: {}", .{err});
+                        dvui.toast(@src(), .{ .message = "Failed to add track" });
+                    };
+                }
+            }
+
+            // Drawn below, once the grid it lines up with is laid out
+            var ruler = dvui.box(@src(), .{}, .{ .expand = .both });
+            ruler_wd = ruler.data().*;
+            ruler.deinit();
+        }
+
         var row = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .vertical });
         defer row.deinit();
 
         self.trackHeaders();
 
+        var grid_rs: dvui.RectScale = undefined;
         {
             var scroll = dvui.scrollArea(@src(), .{ .scroll_info = &self.scroll_info }, .{ .expand = .both });
             defer scroll.deinit();
@@ -85,7 +113,104 @@ pub const TrackArrange = struct {
             const rs = grid.data().contentRectScale();
             self.handleInput(grid.data(), rs);
             self.draw(grid, rs);
+            grid_rs = rs;
         }
+
+        self.startRuler(&ruler_wd, grid_rs);
+    }
+
+    fn startRuler(self: *TrackArrange, wd: *dvui.WidgetData, grid_rs: dvui.RectScale) void {
+        const area = wd.contentRectScale();
+        const rs: dvui.RectScale = .{
+            .r = .{ .x = grid_rs.r.x, .y = area.r.y, .w = grid_rs.r.w, .h = area.r.h },
+            .s = area.s,
+        };
+
+        for (dvui.events()) |*e| {
+            if (!dvui.eventMatchSimple(e, wd)) continue;
+            const me = switch (e.evt) {
+                .mouse => |me| me,
+                else => continue,
+            };
+            switch (me.action) {
+                .press => if (me.button.pointer()) {
+                    e.handle(@src(), wd);
+                    dvui.captureMouse(wd, e.num);
+                    self.setStart(rs.pointFromPhysical(me.p).x);
+                },
+                .motion => if (dvui.captured(wd.id)) {
+                    e.handle(@src(), wd);
+                    self.setStart(rs.pointFromPhysical(me.p).x);
+                },
+                .release => if (me.button.pointer() and dvui.captured(wd.id)) {
+                    e.handle(@src(), wd);
+                    dvui.captureMouse(null, e.num);
+                },
+                else => {},
+            }
+        }
+
+        const prev_clip = dvui.clip(area.r);
+        defer dvui.clipSet(prev_clip);
+
+        const h = area.r.h / area.s;
+        const font = dvui.Font.theme(.body).larger(-2);
+        drawing.fillRect(rs, 0, 0, self.visualWidth(), h, drawing.DAWColors.TRACK_BG_EVEN_COLOR);
+
+        // Number every 1, 2, 4, 8... measures, whatever leaves room for the text
+        var label_every: u32 = 1;
+        while (@as(f32, @floatFromInt(label_every)) * self.measure_w() < 32 and label_every < self.measures) label_every *= 2;
+
+        for (0..self.measures) |m| {
+            const x = @as(f32, @floatFromInt(m)) * self.measure_w();
+            const labelled = m % label_every == 0;
+            const tick_h: f32 = if (labelled) h / 2 else h / 4;
+            drawing.fillRect(rs, x, h - tick_h, 1, tick_h, drawing.DAWColors.MEASURE_LINE_COLOR);
+            if (labelled) {
+                var buf: [16]u8 = undefined;
+                const text = std.fmt.bufPrint(&buf, "{d}", .{m + 1}) catch continue;
+                drawing.drawText(.{
+                    .r = rs.rectToPhysical(.{ .x = x + 4, .y = 2, .w = self.measure_w(), .h = h }),
+                    .s = rs.s,
+                }, text, font, drawing.DAWColors.MUTED_TEXT_COLOR);
+            }
+        }
+
+        // Start marker
+        const start_x = @as(f32, @floatFromInt(self.project.start_measure)) * self.measure_w();
+        drawing.fillRect(rs, start_x, 0, 2, h, drawing.DAWColors.START_MARKER_COLOR);
+        drawing.fillRect(rs, start_x, h - 12, 10, 8, drawing.DAWColors.START_MARKER_COLOR);
+    }
+
+    fn setStart(self: *TrackArrange, x: f32) void {
+        const last: f32 = @floatFromInt(self.measures - 1);
+        self.project.start_measure = @intFromFloat(std.math.clamp(@round(x / self.measure_w()), 0, last));
+        dvui.refresh(null, @src(), null);
+    }
+
+    fn addTrack(self: *TrackArrange) !void {
+        try self.track_arrange_order.ensureUnusedCapacity(self.allocator, 1);
+        const order = self.track_arrange_order.items;
+        const id = if (order.len > 0)
+            try self.project.addTrackLike(self.allocator, self.project.track_map.get(order[order.len - 1]).?.instrument_id)
+        else blk: {
+            const inst = try registry.create(self.allocator, registry.entries[0].kind, @floatFromInt(self.project.SR));
+            const inst_id = self.project.addInstrument(self.allocator, inst) catch |err| {
+                inst.deinit(self.allocator);
+                return err;
+            };
+            const track = try data.Track.init(self.allocator, inst_id);
+            errdefer track.deinit(self.allocator);
+            break :blk try self.project.addTrack(self.allocator, track);
+        };
+        self.track_arrange_order.appendAssumeCapacity(id);
+    }
+
+    pub fn removeTrack(self: *TrackArrange, track: data.TrackId) void {
+        const pos = self.getTrackPosition(track) orelse return;
+        _ = self.track_arrange_order.orderedRemove(pos);
+        self.drag.kind = .None; // the dragged clip may have been on this track
+        self.project.removeTrack(self.allocator, track);
     }
 
     fn trackHeaders(self: *TrackArrange) void {
@@ -150,6 +275,15 @@ pub const TrackArrange = struct {
                         .gravity_y = 0.5,
                         .min_size_content = .all(14),
                     });
+                    if (dvui.buttonIcon(@src(), "Remove Track", dvui.entypo.minus, .{ .draw_focus = false }, .{}, .{
+                        .gravity_x = 1.0,
+                        .gravity_y = 0.5,
+                        .min_size_content = .all(12),
+                        .padding = .all(1),
+                        .margin = .{ .w = 4 },
+                    })) {
+                        self.remove_request = track;
+                    }
                 }
 
                 // Instrument
@@ -202,15 +336,6 @@ pub const TrackArrange = struct {
                         .font = dvui.Font.theme(.body).larger(-2),
                         .color_text = .{ .color = drawing.DAWColors.MUTED_TEXT_COLOR },
                     });
-                }
-
-                if (i == self.track_arrange_order.items.len - 1) {
-                    // Add + button to final track
-
-                    if (dvui.buttonIcon(@src(), "Add Track", dvui.entypo.plus, .{}, .{}, .{ .gravity_x = 0, .gravity_y = 1 })) {
-                        const t = self.project.addTrackLike(self.allocator, trackobj.instrument_id) catch continue;
-                        self.track_arrange_order.append(self.allocator, t) catch continue;
-                    }
                 }
 
             }
@@ -282,11 +407,12 @@ pub const TrackArrange = struct {
         if (c.start == span.start and c.duration == span.len and newTrack == i.track) return i;
 
         const clip_id = c.parent.id;
+        const new = c.withBounds(span.start, span.len);
         const res = self.project.perform(.{ .clip_move = .{
             .clip = clip_id,
             .track = i.track,
-            .from = .{ .track = i.track, .clip = clip_id, .start = c.start, .duration = c.duration },
-            .to = .{ .track = newTrack, .clip = clip_id, .start = span.start, .duration = span.len },
+            .from = .{ .track = i.track, .clip = clip_id, .start = c.start, .duration = c.duration, .offset = c.offset },
+            .to = .{ .track = newTrack, .clip = clip_id, .start = new.start, .duration = new.duration, .offset = new.offset },
         } }, self.allocator) orelse return i;
 
         return res.clip_move orelse i;
@@ -318,6 +444,7 @@ pub const TrackArrange = struct {
             .track = track,
             .start = instance.start,
             .duration = instance.duration,
+            .offset = instance.offset,
         } }, self.allocator);
 
         return res.?.clip_place;
@@ -331,6 +458,7 @@ pub const TrackArrange = struct {
             .track = i.track,
             .start = c.start,
             .duration = c.duration,
+            .offset = c.offset,
         } }, self.allocator);
 
         // TODO: optimize this so that it only checks the currently added note
@@ -395,6 +523,9 @@ pub const TrackArrange = struct {
             }
         }
 
+        // Start position
+        drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.start_measure)) * self.measure_w(), 0, 2, H, drawing.DAWColors.START_MARKER_COLOR);
+
         // Playhead
         drawing.fillRect(rs, @as(f32, @floatFromInt(self.project.playhead_pos)) / @as(f32, @floatFromInt(self.project.time_signature.stepsPerMeasure(self.project.steps_per_quarter))) * self.measure_w(), 0, 2, H, drawing.DAWColors.PLAYHEAD_COLOR);
 
@@ -435,14 +566,15 @@ pub const TrackArrange = struct {
 
         const pitch_range = highest_pitch - lowest_pitch;
 
-        const steps_per_measure: f32 = @floatFromInt(self.project.time_signature.stepsPerMeasure(self.project.steps_per_quarter));
+        const steps_per_measure = self.project.time_signature.stepsPerMeasure(self.project.steps_per_quarter);
+        const step_w = self.measure_w() / @as(f32, @floatFromInt(steps_per_measure));
 
         // Draw note preview
-        for (clip.parent.notes.items, 0..) |note, i| {
-            _ = i;
-            const local_x = @as(f32, @floatFromInt(note.start)) / steps_per_measure * self.measure_w();
-            if (local_x >= content_rect.w) break; // sorted, so the rest are past the edge too
-            var notew = @as(f32, @floatFromInt(note.duration)) / steps_per_measure * self.measure_w();
+        for (clip.parent.notes.items) |note| {
+            const range = clip.visibleRange(note, steps_per_measure) orelse continue;
+            const local_x = @as(f32, @floatFromInt(range.start)) * step_w;
+            if (local_x >= content_rect.w) continue;
+            var notew = @as(f32, @floatFromInt(range.end - range.start)) * step_w;
             notew = @min(notew, content_rect.w - local_x);
             const noteh = content_rect.h / pitch_range;
             const notey = y + (1 - @as(f32, @floatFromInt(note.pitch - lowest_pitch)) / pitch_range) * content_rect.h - noteh;

@@ -59,12 +59,15 @@ fn renderTabPanel() !void {
 
     var panel = dvui.box(@src(), .{}, .{ .expand = .both, .background = true, .border = .all(1) });
     defer panel.deinit();
-    {
+    if (!engine.status.playing.load(.monotonic)) {
+        // Stopped: playback will begin at the start position
+        project.playhead_pos = project.startStep();
+    } else {
         // samples -> steps: step = sample * bpm * steps_per_quarter / (60 * SR)
         const sample: f64 = @floatFromInt(engine.status.playhead_sample.load(.monotonic));
         const spb: f64 = @floatFromInt(project.steps_per_quarter);
         const sr: f64 = @floatFromInt(project.SR);
-        project.playhead_pos = @intFromFloat(sample * project.tempo * spb / (60.0 * sr));
+        project.playhead_pos = @intFromFloat(@round(sample * project.tempo * spb / (60.0 * sr)));
     }
     switch (current_tab) {
         .piano_roll => {
@@ -77,6 +80,13 @@ fn renderTabPanel() !void {
                 changeInstrument(req.track, req.kind) catch |err| {
                     dvui.log.err("Failed to change instrument: {}", .{err});
                     dvui.toast(@src(), .{ .message = "Failed to change instrument" });
+                };
+            }
+            if (track_arranger.remove_request) |track| {
+                track_arranger.remove_request = null;
+                removeTrack(track) catch |err| {
+                    dvui.log.err("Failed to remove track: {}", .{err});
+                    dvui.toast(@src(), .{ .message = "Failed to remove track" });
                 };
             }
         },
@@ -275,7 +285,7 @@ pub fn UITask() !dvui.App.Result {
         if (dvui.button(@src(), if (playing) "Stop" else "Play", .{}, .{})) {
             if (playing) {
                 _ = project.audio_engine.status.playing.store(false, .monotonic);
-                _ = project.audio_engine.status.seek_request.store(0, .monotonic);
+                _ = project.audio_engine.status.seek_request.store(audio.startSample(&project), .monotonic);
                 project.stopPlaying();
             } else {
                 const snapshot = try audio.Snapshot.init(gpa_alloc, &project);
@@ -497,16 +507,32 @@ fn changeInstrument(track_id: data.TrackId, kind: []const u8) !void {
         return err;
     };
 
-    if (was_playing) {
-        // The old snapshot was freed with the old instrument; rebuild and seek back
-        const snapshot = audio.Snapshot.init(gpa_alloc, &project) catch |err| {
-            engine.status.playing.store(false, .release);
-            project.stopPlaying();
-            return err;
-        };
-        engine.pending.store(snapshot, .release);
-        engine.status.seek_request.store(playhead, .monotonic);
-    }
+    if (was_playing) try restorePlayback(playhead);
+}
+
+/// Removes a track. Playback of the others carries on if it was running.
+fn removeTrack(track_id: data.TrackId) !void {
+    const was_playing = engine.status.playing.load(.acquire);
+    const playhead = engine.status.playhead_sample.load(.monotonic);
+
+    try haltAudio();
+    defer resumeAudio();
+
+    track_arranger.removeTrack(track_id);
+
+    if (was_playing) try restorePlayback(playhead);
+}
+
+/// Rebuilds the snapshot freed by `haltAudio` and seeks back to `playhead`.
+/// Stops playback on failure.
+fn restorePlayback(playhead: u64) !void {
+    const snapshot = audio.Snapshot.init(gpa_alloc, &project) catch |err| {
+        engine.status.playing.store(false, .release);
+        project.stopPlaying();
+        return err;
+    };
+    engine.pending.store(snapshot, .release);
+    engine.status.seek_request.store(playhead, .monotonic);
 }
 
 /// Replaces the open project with `loaded`, taking ownership of it.
